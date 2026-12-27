@@ -20,6 +20,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
+use tokio::sync::oneshot::Receiver as Receive;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFStartup};
 use windows::Win32::Media::timeBeginPeriod;
@@ -248,6 +249,22 @@ impl Studio {
             self.shared.tracks[i].lock().unwrap().rec = Some(r);
         }
         Ok(())
+    }
+    /// This moment: the recording and how many milliseconds in, and an answer that comes when viewers get to
+    /// it. The landscape and vertical pictures run side by side, so the first one speaks for both.
+    pub fn mark(&self) -> (Option<(PathBuf, u64)>, Option<Receive<Option<u64>>>) {
+        let us = self.shared.us();
+        let (mut rec, mut live) = (None, None);
+        for t in &self.shared.tracks {
+            let t = t.lock().unwrap();
+            if let (None, Some(r)) = (&rec, t.rec.as_ref().filter(|r| r.error.is_none())) {
+                rec = Some((r.path.clone(), r.at(us) / 1000));
+            }
+            if let (None, Some(l)) = (&live, &t.live) {
+                live = Some(l.live.mark());
+            }
+        }
+        (rec, live)
     }
     pub fn pause(&self, on: bool) {
         for t in &self.shared.tracks {

@@ -76,6 +76,9 @@ pub enum EngineMsg {
         reply: oneshot::Sender<CapturedKey>,
     },
     Status(oneshot::Sender<EngineStatus>),
+    /// Mark this moment. Answers when it goes out to viewers, with its place in the stream's video in
+    /// milliseconds, or None if removing the delay skipped it.
+    Mark(oneshot::Sender<Option<u64>>),
     Configure {
         filler_fps: u32,
         max_delay_ms: u64,
@@ -253,6 +256,8 @@ pub struct Engine {
     rewind_ms: u64,
     /// VOD sound for the packet being sent right now.
     vod: Option<Bytes>,
+    /// Marked moments that haven't gone out yet, by when they were marked, oldest first.
+    marks: VecDeque<(u64, oneshot::Sender<Option<u64>>)>,
 }
 
 impl Engine {
@@ -301,6 +306,7 @@ impl Engine {
             history_bytes: 0,
             rewind_ms: 120_000,
             vod: None,
+            marks: VecDeque::new(),
         }
     }
 
@@ -398,6 +404,10 @@ impl Engine {
             EngineMsg::Status(reply) => {
                 let _ = reply.send(self.status());
             }
+            EngineMsg::Mark(reply) => {
+                let now = self.now();
+                self.marks.push_back((now, reply));
+            }
             EngineMsg::Configure {
                 filler_fps,
                 max_delay_ms,
@@ -411,6 +421,15 @@ impl Engine {
                 if rewind_ms == 0 {
                     self.clear_history();
                 }
+            }
+        }
+    }
+
+    /// Answer the marks made up to `arrive`, now that this part of the stream goes out or is skipped.
+    fn answer_marks(&mut self, arrive: u64, at: Option<i64>) {
+        while self.marks.front().is_some_and(|m| m.0 <= arrive) {
+            if let Some((_, reply)) = self.marks.pop_front() {
+                let _ = reply.send(at.map(|t| t.max(0) as u64));
             }
         }
     }
@@ -871,6 +890,8 @@ impl Engine {
             }
         }
         if !self.source_active && self.queue.is_empty() && self.output_started {
+            // Marked after the last picture: the end of the video is as close as it gets.
+            self.answer_marks(u64::MAX, Some(self.last_out_max));
             self.reset_output();
             (self.sink)(EngineEvent::Ended);
         }
@@ -911,8 +932,12 @@ impl Engine {
         // If the resume point is already overdue, pace the rest by that slack instead of
         // bursting, so the output timeline stays in step with real time.
         self.slack_ms = now.saturating_sub(first.arrive + self.delay_ms);
-        let (first_ts, first_session) = (first.ts, first.session);
+        let (first_ts, first_session, first_arrive) = (first.ts, first.session, first.arrive);
         let start = self.timeline_now(now);
+        // Before the first picture there's nothing to skip: those marks belong at the very start.
+        if idx > 0 && self.offset.is_some() {
+            self.answer_marks(first_arrive.saturating_sub(1), None);
+        }
         self.offset = Some(start - first_ts);
         self.out_session = Some(first_session);
         for kind in [Kind::Data, Kind::Video, Kind::Audio] {
@@ -1059,6 +1084,9 @@ impl Engine {
                 return true;
             }
             let p = self.pop_front().unwrap();
+            if !p.header {
+                self.answer_marks(p.arrive, Some(out_f.round() as i64));
+            }
             let speed = self.ramp.as_ref().map(|r| r.speed).unwrap_or(1.0);
 
             // Ramp reached its target? Continue normally from this packet on.

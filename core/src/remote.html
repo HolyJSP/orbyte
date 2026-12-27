@@ -11,7 +11,7 @@ button:active{transform:scale(.97)}button[aria-pressed=true]{background:#1D5FD6;
 </style></head><body><header><h1>Orbyte</h1><span id="st" role="status">Connecting</span></header>
 <div class="g"><button id="live"><span>Start stream</span></button><button id="record">Start recording</button></div>
 <h2>Scenes</h2><div class="g" id="scenes"></div>
-<h2>Quick buttons</h2><div class="g"><button data-a="mute" id="mute">Mute mic</button><button data-a="clip">Save clip</button><button data-a="replay">Show replay</button><button data-a="delay" id="delay">30 s delay</button></div><p id="msg" role="status"></p>
+<h2>Quick buttons</h2><div class="g"><button data-a="mute" id="mute">Mute mic</button><button data-a="clip">Save clip</button><button data-a="replay">Show replay</button><button data-a="mark">Mark this moment</button><button data-a="delay" id="delay">30 s delay</button></div><p id="msg" role="status"></p>
 <script>
 const $=s=>document.querySelector(s),k=new URLSearchParams(location.search).get('k')||'';let S={},t0=0;
 const go=a=>fetch('/do/'+a+'?k='+encodeURIComponent(k),{method:'POST'}).then(()=>setTimeout(load,150),off);
