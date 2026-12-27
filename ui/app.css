@@ -591,7 +591,7 @@ body.studioOn .key .onair{display:block;background:var(--step);color:var(--text)
 #chat time{display:none;font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums;margin-right:6px;white-space:nowrap}#chat.times time{display:inline}#chat .actl time{margin:1px 0 0;flex:none}
 .arow time{white-space:nowrap}
 .ghead .tools [data-a=chattime][aria-pressed=true],.ghead .tools [data-a=acttime][aria-pressed=true]{color:var(--text);background:none}.ghead .tools [data-a=chattime][aria-pressed=false],.ghead .tools [data-a=acttime][aria-pressed=false]{opacity:.55}
-#stprev{color:var(--text);border-radius:6px;padding:0 6px;margin:0 -6px;min-height:22px;cursor:pointer}#stprev[hidden]{display:none}#stprev:hover{background:var(--hov)}#stprev svg{color:var(--mut)}
+
 /* lists fade at whichever end has more, and rows never squash */
 .srcs,.keys,.chans,#acts{overscroll-behavior:contain;scrollbar-gutter:auto}.keys{grid-auto-rows:max-content}.srcs li,.chans .ch{flex-shrink:0}
 @property --fadet{syntax:'<length>';inherits:false;initial-value:0px}
@@ -623,3 +623,8 @@ textarea.code{min-height:220px;font:12px/1.55 var(--mono);white-space:pre;overfl
 .upwait{height:4px;border-radius:2px;background:var(--line2);overflow:hidden;margin:16px 0 4px}.upwait i{display:block;width:30%;height:100%;border-radius:2px;background:var(--acc);animation:upgo 1.1s ease-in-out infinite alternate}@keyframes upgo{to{transform:translateX(233%)}}
 @media(prefers-reduced-motion:reduce){.upwait i{animation:none;width:100%}}
 textarea.code{width:100%;padding:10px 12px;background:var(--in);color:var(--text);border:1px solid var(--line2);border-radius:var(--rs);resize:vertical}
+
+/* 0.18 */
+.d-preview.off .stagebox{border-radius:var(--rs);background:var(--well)}.d-preview.off .stagebox>:not(#prevoff){display:none!important}
+#chat .actl{padding:0}#chat .actl button{display:flex;gap:7px;align-items:flex-start;width:100%;padding:4px 6px;text-align:left;border-radius:inherit;outline-offset:-2px}#chat .actl time{margin:1px 0 0}#chat .actl span{min-width:0}
+@media(hover:hover) and (pointer:fine){#chat .actl button:hover{background:var(--hov)}}

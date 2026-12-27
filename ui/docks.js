@@ -6,7 +6,7 @@ const Docks=(()=>{
   const Z=()=>window.__z||1; // the demo's size setting; the app resizes the whole window instead
   const D={};let T,floats=[],locked=false,flat=false,onchange=()=>{},menu=()=>{},list=()=>{},ic=()=>'',flatOn='scenes',big='';const hid=new Set(); // hidden docks keep their place, so they come back where they were
   const G=(tabs,w=1,active)=>({tabs,w,active:active||tabs[0]}),N=(dir,w,...kids)=>({dir,w,kids});
-  const base=()=>N('row',1,N('col',78,N('row',70,G(['preview'],73),N('col',27,G(['scenes'],34),G(['sources'],27),G(['delay','switcher','bot'],39))),N('row',30,G(['audio'],60),G(['controls'],40))),N('col',22,G(['activity'],30),G(['chat'],70)));
+  const base=()=>N('row',1,N('col',78,N('row',70,G(['preview'],73),N('col',27,G(['scenes'],50),G(['sources'],50))),N('row',30,G(['audio'],60),G(['controls','delay','switcher','bot'],40))),G(['chat'],22));
   const groups=(n=T,o=[])=>{if(!n)return o;n.tabs?o.push(n):n.kids.forEach(k=>groups(k,o));return o};
   const where=id=>groups().find(g=>g.tabs.includes(id));
   const isOpen=id=>!hid.has(id)&&(!!where(id)||floats.some(f=>f.id===id));
@@ -53,7 +53,7 @@ const Docks=(()=>{
     flat=innerWidth<860;document.body.classList.toggle('flat',flat);document.body.classList.toggle('locked',locked);
     const fid=document.activeElement?.id,at=[...document.querySelectorAll('.dock .scroll')].map(e=>[e,e.scrollLeft,e.scrollTop]).filter(x=>x[1]||x[2]); // lists stay where you scrolled them
     if(flat){
-      const ids=['scenes','sources','audio','delay','activity','chat','info','bot','switcher',...Object.keys(D).filter(k=>D[k].extra)];if(!ids.includes(flatOn))flatOn='scenes';
+      const ids=['scenes','sources','audio','delay','activity','chat','info','bot','switcher',...Object.keys(D).filter(k=>D[k].extra)].filter(k=>!D[k].inside?.());if(!ids.includes(flatOn))flatOn='scenes';
       const top=document.createElement('section');top.className='flatprev';top.append(D.preview.el);
       const g=group({tabs:ids,active:flatOn,w:1}),c=document.createElement('section');c.className='flatctl';c.append(D.controls.el);
       root.replaceChildren(...(hid.has('preview')?[]:[top]),g,c);floatBox.replaceChildren();
@@ -68,17 +68,17 @@ const Docks=(()=>{
   root.addEventListener('pointerdown',e=>{
     const g=e.target.closest('.gut');if(!g)return;e.preventDefault();const[n,h,i]=g._n,a=n.kids[h],b=n.kids[i],ea=g.previousSibling,eb=g.nextSibling,R=n.dir==='row',sz=x=>x.getBoundingClientRect()[R?'width':'height'],s0=sz(ea),tot=s0+sz(eb),w=a.w+b.w,p0=R?e.clientX:e.clientY;
     g.setPointerCapture(e.pointerId);g.classList.add('on');const min=Math.min(120,tot/2-1);
-    const mv=v=>{const s=clampN(s0+(R?v.clientX:v.clientY)-p0,min,tot-min);a.w=w*s/tot;b.w=w-a.w;ea.style.flexGrow=a.w;eb.style.flexGrow=b.w};
+    const mv=v=>{if(!v.buttons)return g.releasePointerCapture(v.pointerId);const s=clampN(s0+(R?v.clientX:v.clientY)-p0,min,tot-min);a.w=w*s/tot;b.w=w-a.w;ea.style.flexGrow=a.w;eb.style.flexGrow=b.w};
     const up=()=>{g.classList.remove('on');g.removeEventListener('pointermove',mv);onchange()};g.addEventListener('pointermove',mv);g.addEventListener('lostpointercapture',up,{once:true})});
   root.addEventListener('dblclick',e=>{const t=e.target.closest('.tab');if(t&&!flat){big=big?'':t.dataset.dock;render()}});
   root.addEventListener('keydown',e=>{const g=e.target.closest('.gut');if(!g)return;const[n,h,i]=g._n,d={ArrowLeft:-1,ArrowUp:-1,ArrowRight:1,ArrowDown:1}[e.key];if(!d)return;e.preventDefault();const a=n.kids[h],b=n.kids[i],w=a.w+b.w;a.w=clampN(a.w+d*w*.04,w*.15,w*.85);b.w=w-a.w;g.previousSibling.style.flexGrow=a.w;g.nextSibling.style.flexGrow=b.w;onchange()});
   /* drag a tab: follow the pointer 1:1, show where it lands */
   document.addEventListener('pointerdown',e=>{
     if(e.button||flat)return;const grip=e.target.closest('.fgrip');
-    if(grip){const el=grip.parentNode,f=el._f,x=e.clientX,y=e.clientY,w=f.w,h=f.h;grip.setPointerCapture(e.pointerId);const mv=v=>{f.w=clampN(w+v.clientX-x,240,innerWidth);f.h=clampN(h+v.clientY-y,160,innerHeight);el.style.width=f.w+'px';el.style.height=f.h+'px'};grip.addEventListener('pointermove',mv);grip.addEventListener('lostpointercapture',()=>{grip.removeEventListener('pointermove',mv);onchange()},{once:true});return}
+    if(grip){const el=grip.parentNode,f=el._f,x=e.clientX,y=e.clientY,w=f.w,h=f.h;grip.setPointerCapture(e.pointerId);const mv=v=>{if(!v.buttons)return grip.releasePointerCapture(v.pointerId);f.w=clampN(w+v.clientX-x,240,innerWidth);f.h=clampN(h+v.clientY-y,160,innerHeight);el.style.width=f.w+'px';el.style.height=f.h+'px'};grip.addEventListener('pointermove',mv);grip.addEventListener('lostpointercapture',()=>{grip.removeEventListener('pointermove',mv);onchange()},{once:true});return}
     const tab=e.target.closest('.tab');if(!tab||locked)return;const id=tab.dataset.dock,fl=tab.closest('.float'),x0=e.clientX,y0=e.clientY;let on=false,hit=null;
     const mv=v=>{
-      if(v.pointerId!==e.pointerId)return;
+      if(v.pointerId!==e.pointerId)return;if(!v.buttons)return end(v,true); // let go while another window was in front
       if(!on){if(Math.hypot(v.clientX-x0,v.clientY-y0)<6)return;on=true;ghost.innerHTML=ic(D[id].icon,16)+'<b></b>';ghost.lastChild.textContent=D[id].name;ghost.classList.add('on');document.body.classList.add('dragging');tab.classList.add('lift')}
       if(fl&&fl._f){const f=fl._f;fl.style.transform=`translate(${(v.clientX-x0)/Z()}px,${(v.clientY-y0)/Z()}px)`}
       ghost.style.transform=`translate(${v.clientX/Z()+12}px,${v.clientY/Z()+10}px)`;hit=null;
@@ -88,7 +88,7 @@ const Docks=(()=>{
         const o=side==='left'?[0,0,.5,1]:side==='right'?[.5,0,.5,1]:side==='top'?[0,0,1,.5]:side==='bottom'?[0,.5,1,.5]:[0,0,1,1];
         Object.assign(drop.style,{left:(r.left+r.width*o[0])/Z()+'px',top:(r.top+r.height*o[1])/Z()+'px',width:r.width*o[2]/Z()+'px',height:r.height*o[3]/Z()+'px'});drop.classList.add('on')}else drop.classList.remove('on')};
     const end=(v,cancel)=>{document.removeEventListener('pointermove',mv);document.removeEventListener('pointerup',up);document.removeEventListener('pointercancel',no);document.removeEventListener('keydown',esc,true);
-      ghost.classList.remove('on');drop.classList.remove('on');document.body.classList.remove('dragging');tab.classList.remove('lift');if(fl)fl.style.transform='';if(!on)return;
+      ghost.classList.remove('on');drop.classList.remove('on');document.body.classList.remove('dragging');tab.classList.remove('lift');if(fl)fl.style.transform='';if(!on||v.type==='pointermove')return;
       const kill=c=>{c.stopPropagation();c.preventDefault()};addEventListener('click',kill,true);setTimeout(()=>removeEventListener('click',kill,true),0);
       if(cancel)return;if(hit)move(id,hit.g,hit.side);else if(fl){const f=fl._f;f.x=clampN(f.x+(v.clientX-x0)/Z(),0,innerWidth/Z()-80);f.y=clampN(f.y+(v.clientY-y0)/Z(),40,innerHeight/Z()-80);render()}else float(id,v.clientX/Z()-60,v.clientY/Z()-16)};
     const up=v=>v.pointerId===e.pointerId&&end(v),no=v=>end(v,true),esc=v=>{if(v.key==='Escape'){v.stopPropagation();end(v,true)}};
