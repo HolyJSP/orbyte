@@ -76,6 +76,10 @@ impl RecTrack {
         self.paused = on;
         self.resume |= !on;
     }
+    /// How far into the file this moment is, in microseconds. While paused, that's where it will carry on.
+    pub fn at(&self, us: u64) -> u64 {
+        if self.paused || self.resume { self.last } else { self.base.map_or(0, |b| us.saturating_sub(b)) }
+    }
     pub fn finish(&mut self) -> std::io::Result<u64> {
         self.mp4.take().map_or(Ok(0), |m| m.finish())
     }
