@@ -199,9 +199,9 @@ pub async fn twitch(who: Arc<Mutex<Option<Twitch>>>, url: &str, save: impl Fn(&T
 pub fn streamelements_event(d: &Value) -> Option<Value> {
     let (site, x) = (s(d, "provider"), &d["data"]);
     let who = Some(s(x, "displayName")).filter(|w| !w.is_empty()).unwrap_or(s(x, "username"));
+    let (v, c) = (n(&x["amount"]), Some(s(x, "currency")).filter(|c| !c.is_empty()).unwrap_or("USD"));
     let money = || {
-        let (v, c) = (n(&x["amount"]), Some(s(x, "currency")).filter(|c| !c.is_empty()).unwrap_or("USD").to_string());
-        match c.as_str() {
+        match c {
             "USD" => format!("${v:.2}"),
             "EUR" => format!("€{v:.2}"),
             "GBP" => format!("£{v:.2}"),
@@ -209,9 +209,11 @@ pub fn streamelements_event(d: &Value) -> Option<Value> {
         }
     };
     let mut a = act(if site.is_empty() { "tip" } else { site }, "", who);
+    // Kick and YouTube may tell us the same thing themselves, so say who this came from.
+    a["via"] = json!("streamelements");
     match s(d, "type") {
-        "tip" => (a["kind"], a["money"], a["site"]) = (json!("tip"), json!(money()), json!("tip")),
-        "superchat" => (a["kind"], a["money"]) = (json!("superchat"), json!(money())),
+        "tip" => (a["kind"], a["money"], a["amount"], a["cur"], a["site"]) = (json!("tip"), json!(money()), json!(v), json!(c), json!("tip")),
+        "superchat" => (a["kind"], a["money"], a["amount"], a["cur"]) = (json!("superchat"), json!(money()), json!(v), json!(c)),
         // Twitch tells us about these itself.
         _ if site == "twitch" => return None,
         "follow" => a["kind"] = json!("follow"),
@@ -377,6 +379,7 @@ pub fn youtube_item(i: &Value) -> Vec<Value> {
             let d = &sn[if k == "superChatEvent" { "superChatDetails" } else { "superStickerDetails" }];
             let mut a = act("youtube", "superchat", who);
             (a["money"], a["text"]) = (d["amountDisplayString"].clone(), d["userComment"].clone());
+            (a["amount"], a["cur"]) = (json!(n(&d["amountMicros"]) / 1e6), d["currency"].clone());
             vec![a]
         }
         "newSponsorEvent" => vec![act("youtube", "member", who)],
@@ -516,6 +519,7 @@ mod tests {
     fn reads_streamelements_kick_and_youtube() {
         let a = streamelements_event(&json!({ "type": "tip", "provider": "twitch", "data": { "username": "dusty", "amount": 5, "currency": "USD", "message": "gg" } })).unwrap();
         assert_eq!((s(&a, "money"), s(&a, "text"), s(&a, "site")), ("$5.00", "gg", "tip"));
+        assert_eq!((a["amount"].as_f64(), s(&a, "cur"), s(&a, "via")), (Some(5.0), "USD", "streamelements"));
         assert!(streamelements_event(&json!({ "type": "follow", "provider": "twitch", "data": { "username": "x" } })).is_none());
         assert_eq!(streamelements_event(&json!({ "type": "follow", "provider": "kick", "data": { "displayName": "K" } })).unwrap()["site"], "kick");
         let c = kick_event("App\\Events\\ChatMessageEvent", &json!({ "id": "a", "content": "hi [emote:37226:KEKW] all", "sender": { "username": "bob", "identity": { "badges": [{ "type": "moderator" }] } } })).unwrap();
@@ -525,8 +529,9 @@ mod tests {
         assert_eq!(kick_room(r#"{"id":1,"chatroom":{"id":777,"channel_id":1}}"#), Some(777));
         assert_eq!(kick_room(r#"junk "chatroom": {"id": 88, "x"#), Some(88));
         assert_eq!(kick_room("https://kick.com/me"), None);
-        let y = youtube_item(&json!({ "id": "1", "snippet": { "type": "superChatEvent", "superChatDetails": { "amountDisplayString": "$10.00", "userComment": "wow" } }, "authorDetails": { "displayName": "Tom" } }));
+        let y = youtube_item(&json!({ "id": "1", "snippet": { "type": "superChatEvent", "superChatDetails": { "amountMicros": "10000000", "currency": "USD", "amountDisplayString": "$10.00", "userComment": "wow" } }, "authorDetails": { "displayName": "Tom" } }));
         assert_eq!((s(&y[0], "money"), s(&y[0], "who")), ("$10.00", "Tom"));
+        assert_eq!((y[0]["amount"].as_f64(), s(&y[0], "cur")), (Some(10.0), "USD"));
     }
 
     fn sink() -> (Out, Arc<std::sync::Mutex<Vec<Value>>>) {
