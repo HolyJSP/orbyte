@@ -14,6 +14,8 @@ mod camera;
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
+mod crash;
+#[cfg(windows)]
 mod encoder;
 #[cfg(windows)]
 mod gpu;

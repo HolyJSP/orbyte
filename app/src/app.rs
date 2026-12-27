@@ -104,9 +104,20 @@ pub enum Ev {
     /// To the interface.
     Emit(Value),
     Key(u32),
-    /// A game covers Orbyte (or it's minimized), or it's back in view.
-    Covered(bool),
+    /// Went behind another window (or was minimized), or came back in view.
+    Covered,
+    /// Has been out of sight for a minute.
+    Rest,
+    /// A page's program stopped, and whether it took the whole browser with it.
+    Gone(Who, bool),
+    Rebuild(u8),
     Quit,
+}
+
+#[derive(Clone, Debug)]
+pub enum Who {
+    Main,
+    Dock(String),
 }
 
 pub fn folder() -> PathBuf {
@@ -283,6 +294,16 @@ struct App {
     pop_context: WebContext,
     /// Web pages shown inside docks, by dock.
     docks: HashMap<String, DockPage>,
+    /// The pages are asleep because nobody can see them.
+    asleep: bool,
+    /// When the interface last had to be brought back.
+    falls: Vec<Instant>,
+    /// When the stream and the recording began, for a page that comes back.
+    began: [Option<Instant>; 2],
+    paused: bool,
+    /// What viewers see in studio mode.
+    air: Value,
+    back: Value,
     profiles: Profiles,
     /// What the interface starts from. It reads this as boot.js each time it loads.
     boot: Arc<Mutex<String>>,
@@ -295,8 +316,8 @@ struct App {
 
 pub fn run() {
     let log = logger();
-    let l = log.clone();
-    std::panic::set_hook(Box::new(move |p| l(format!("CRASH {p}"))));
+    let why = crate::crash::last();
+    crate::crash::watch(log.clone());
     log(format!("Orbyte {} started", env!("CARGO_PKG_VERSION")));
     let Some(_one) = only_one(std::env::args().any(|a| a == "--restarted")) else { return };
     unsafe {
@@ -309,7 +330,10 @@ pub fn run() {
     }
     let profiles: Profiles = serde_json::from_value::<Profiles>(load(PROFILES)).unwrap_or_default().ready();
     accounts::use_profile(&profiles.active);
-    let crashed = load(SESSION);
+    let mut crashed = load(SESSION);
+    if crashed.is_object() {
+        crashed["why"] = json!(why);
+    }
     let el = EventLoop::<Ev>::with_user_event().build().expect("event loop");
     let proxy = el.create_proxy();
     let p = proxy.clone();
@@ -345,6 +369,12 @@ pub fn run() {
         glance: Arc::new(Mutex::new("{}".into())),
         pops: vec![],
         docks: HashMap::new(),
+        asleep: false,
+        falls: vec![],
+        began: [None; 2],
+        paused: false,
+        air: Value::Null,
+        back: Value::Null,
         profiles,
         boot: Default::default(),
         obs_site: None,
@@ -414,10 +444,112 @@ impl ApplicationHandler<Ev> for App {
             *self.twitch.try_lock().unwrap() = Some(Twitch::new(reqwest::Client::new(), id, t));
         }
         self.set_boot(false);
+        let web = self.make_page(&win);
+        match web {
+            Ok(w) => self.web = Some(w),
+            Err(e) => {
+                (self.log)(format!("WebView2: {e}"));
+                rfd::MessageDialog::new().set_title("Orbyte").set_description("Orbyte needs Microsoft Edge WebView2, which comes with Windows 11 and most Windows 10 PCs. Install the WebView2 Runtime from Microsoft, then open Orbyte again.").show();
+                return el.exit();
+            }
+        }
+        self.window = Some(win);
+        self.title();
+        self.load_sting(false);
+        self.watch();
+        self.pages = Some(Web::start(self.log.clone()));
+        for f in ["twitch", "streamelements", "kick", "youtube"] {
+            self.feed(f);
+        }
+        self.remote();
+        note_version();
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, e: WindowEvent) {
+        if let Some(i) = self.pops.iter().position(|p| p.0.id() == id) {
+            match e {
+                WindowEvent::Resized(s) if s.width > 0 && s.height > 0 => {
+                    let _ = self.pops[i].1.set_bounds(Rect { position: PhysicalPosition::new(0, 0).into(), size: s.into() });
+                }
+                WindowEvent::CloseRequested => {
+                    let (win, view) = self.pops.remove(i);
+                    drop(view); // the page goes before its window
+                    drop(win);
+                }
+                _ => {}
+            }
+            return;
+        }
+        match e {
+            // Minimizing reports a size of zero. Passing that on would rebuild the whole layout twice.
+            WindowEvent::Resized(s) if s.width > 0 && s.height > 0 => self.resize(s),
+            WindowEvent::Focused(true) => {
+                // Back in view at once, without waiting for the next check.
+                if let Some(s) = &self.studio {
+                    s.shared.hidden.store(false, Relaxed);
+                }
+                let slept = self.asleep;
+                self.sleep();
+                // A click on a page already gives that page the keyboard. Moving it again in the middle of the
+                // click would close the menu being opened, or take the keyboard from the dock being clicked.
+                if let (Some(w), true) = (&self.web, slept || !self.clicking_page()) {
+                    let _ = w.focus();
+                }
+            }
+            WindowEvent::CloseRequested => {
+                if self.studio.as_ref().is_some_and(|s| s.is_live() || s.is_recording()) {
+                    self.send(json!({ "t": "confirm_close" }));
+                } else {
+                    self.quit(el);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, e: Ev) {
+        match e {
+            Ev::Emit(v) => self.send(v),
+            Ev::Key(id) => {
+                if let Some((_, a)) = self.bound.get(&id) {
+                    self.send(json!({ "t": "hotkey", "a": a }));
+                }
+            }
+            Ev::Quit => self.quit(el),
+            Ev::Covered => self.sleep(),
+            Ev::Gone(who, all) => self.gone(who, all),
+            Ev::Rebuild(n) => self.rebuild(n),
+            Ev::Rest => {
+                if let (Some(w), true) = (&self.web, self.asleep) {
+                    let _ = w.set_memory_usage_level(MemoryUsageLevel::Low);
+                }
+            }
+            Ev::Ipc(v) if v["t"] == "popout" => {
+                if let Err(m) = self.popout(el, &v) {
+                    self.send(json!({ "t": "toast", "m": m }));
+                }
+            }
+            Ev::Ipc(v) => {
+                if let Err(m) = self.ipc(&v) {
+                    (self.log)(format!("{}: {m}", v["t"]));
+                    self.send(json!({ "t": "toast", "m": m }));
+                }
+            }
+        }
+        if self.dirty.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
+            self.dirty = None;
+            save("studio.json", &self.latest);
+        }
+    }
+}
+
+impl App {
+    /// The interface: one page that fills the window.
+    fn make_page(&mut self, win: &Window) -> wry::Result<WebView> {
         let boot = self.boot.clone();
         let p = self.proxy.clone();
         let web = WebViewBuilder::new_with_web_context(&mut self.context)
-            .with_bounds(Rect { position: PhysicalPosition::new(0, 0).into(), size: size.into() })
+            .with_bounds(Rect { position: PhysicalPosition::new(0, 0).into(), size: win.inner_size().into() })
             .with_transparent(true)
             .with_devtools(cfg!(debug_assertions))
             // The first part is wry's own default. The rest keeps timers right while the interface sleeps.
@@ -460,107 +592,139 @@ impl ApplicationHandler<Ev> for App {
                 }
             })
             .with_url("orbyte://localhost/")
-            .build_as_child(&win);
-        match web {
-            Ok(w) => self.web = Some(w),
-            Err(e) => {
-                (self.log)(format!("WebView2: {e}"));
-                rfd::MessageDialog::new().set_title("Orbyte").set_description("Orbyte needs Microsoft Edge WebView2, which comes with Windows 11 and most Windows 10 PCs. Install the WebView2 Runtime from Microsoft, then open Orbyte again.").show();
-                return el.exit();
+            .build_as_child(win)?;
+        self.guard(&web, Who::Main);
+        Ok(web)
+    }
+    /// Pages run in programs of their own, and those can crash or be stopped by Windows. Hear about it.
+    fn guard(&self, v: &WebView, who: Who) {
+        use webview2_com::{Microsoft::Web::WebView2::Win32::*, ProcessFailedEventHandler};
+        let (p, log, mut token) = (self.proxy.clone(), self.log.clone(), 0);
+        let h = ProcessFailedEventHandler::create(Box::new(move |_, a| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED;
+            if let Some(a) = a {
+                let _ = unsafe { a.ProcessFailedKind(&mut kind) };
+            }
+            log(format!("A part of the browser stopped: {who:?}, kind {}", kind.0));
+            // The others (graphics, sound, a frame) come back by themselves.
+            if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+                let _ = p.send_event(Ev::Gone(who.clone(), kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED));
+            }
+            Ok(())
+        }));
+        let _ = unsafe { v.webview().add_ProcessFailed(&h, &mut token) };
+    }
+    /// Brings a page back. Streams and recordings run in Orbyte itself, so they carry on meanwhile.
+    fn gone(&mut self, who: Who, all: bool) {
+        match who {
+            Who::Main => {
+                self.falls.retain(|t| t.elapsed() < Duration::from_secs(120));
+                self.falls.push(Instant::now());
+                if self.falls.len() > 4 {
+                    (self.log)("The interface keeps stopping".into());
+                    let busy = self.studio.as_ref().is_some_and(|s| s.is_live() || s.is_recording());
+                    if self.falls.len() == 5 {
+                        let d = rfd::MessageDialog::new().set_title("Orbyte").set_description(if busy { "Orbyte's window keeps having a problem. Your stream or recording is still running. Close this message and then Orbyte when you're ready to stop." } else { "Orbyte's window keeps having a problem. Restart Orbyte. If that doesn't help, restart your PC." });
+                        match &self.window { Some(w) => d.set_parent(w).show(), None => d.show() };
+                    }
+                    return;
+                }
+                self.set_back();
+                if all {
+                    self.web = None;
+                    self.later(Ev::Rebuild(0));
+                } else if let Some(w) = &self.web {
+                    let _ = w.reload();
+                }
+            }
+            Who::Dock(_) if all => {
+                self.docks.clear();
+                self.send(json!({ "t": "redock" }));
+            }
+            Who::Dock(id) => {
+                if let Some(d) = self.docks.get(&id) {
+                    let _ = d.view.reload();
+                }
             }
         }
+    }
+    /// The browser needs a moment to close completely before it can start again.
+    fn later(&self, e: Ev) {
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(800));
+            let _ = p.send_event(e);
+        });
+    }
+    fn rebuild(&mut self, tries: u8) {
+        let Some(win) = self.window.take() else { return };
+        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Orbyte").join("webview");
+        self.context = WebContext::new(Some(dir));
+        self.set_back();
+        let r = self.make_page(&win);
         self.window = Some(win);
-        self.title();
-        self.load_sting(false);
-        self.watch();
-        self.pages = Some(Web::start(self.log.clone()));
-        for f in ["twitch", "streamelements", "kick", "youtube"] {
-            self.feed(f);
-        }
-        self.remote();
-        note_version();
-    }
-
-    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, e: WindowEvent) {
-        if let Some(i) = self.pops.iter().position(|p| p.0.id() == id) {
-            match e {
-                WindowEvent::Resized(s) => {
-                    let _ = self.pops[i].1.set_bounds(Rect { position: PhysicalPosition::new(0, 0).into(), size: s.into() });
-                }
-                WindowEvent::CloseRequested => {
-                    let (win, view) = self.pops.remove(i);
-                    drop(view); // the page goes before its window
-                    drop(win);
-                }
-                _ => {}
+        match r {
+            Ok(w) => {
+                self.web = Some(w);
+                self.asleep = false;
+                self.sleep();
             }
-            return;
-        }
-        match e {
-            WindowEvent::Resized(s) => self.resize(s),
-            WindowEvent::Focused(true) => {
-                // Back in view at once, without waiting for the next check.
-                if self.studio.as_ref().is_some_and(|s| s.shared.hidden.swap(false, Relaxed)) {
-                    self.user_event(el, Ev::Covered(false));
-                }
-                if let Some(w) = &self.web {
-                    let _ = w.focus();
+            Err(e) => {
+                (self.log)(format!("Opening the interface again: {e}"));
+                if tries < 8 {
+                    self.later(Ev::Rebuild(tries + 1));
                 }
             }
-            WindowEvent::CloseRequested => {
-                if self.studio.as_ref().is_some_and(|s| s.is_live() || s.is_recording()) {
-                    self.send(json!({ "t": "confirm_close" }));
-                } else {
-                    self.quit(el);
-                }
-            }
-            _ => {}
         }
     }
-
-    fn user_event(&mut self, el: &ActiveEventLoop, e: Ev) {
-        match e {
-            Ev::Emit(v) => self.send(v),
-            Ev::Key(id) => {
-                if let Some((_, a)) = self.bound.get(&id) {
-                    self.send(json!({ "t": "hotkey", "a": a }));
-                }
-            }
-            Ev::Quit => self.quit(el),
-            Ev::Covered(on) => {
-                if let Some(w) = &self.web {
-                    let _ = w.set_visible(!on);
-                    let _ = w.set_memory_usage_level(if on { MemoryUsageLevel::Low } else { MemoryUsageLevel::Normal });
-                }
-                for d in self.docks.values() {
-                    let _ = d.view.set_visible(d.show && !on);
-                }
-            }
-            Ev::Ipc(v) if v["t"] == "popout" => {
-                if let Err(m) = self.popout(el, &v) {
-                    self.send(json!({ "t": "toast", "m": m }));
-                }
-            }
-            Ev::Ipc(v) => {
-                if let Err(m) = self.ipc(&v) {
-                    (self.log)(format!("{}: {m}", v["t"]));
-                    self.send(json!({ "t": "toast", "m": m }));
-                }
-            }
-        }
-        if self.dirty.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
-            self.dirty = None;
-            save("studio.json", &self.latest);
-        }
+    /// Like `set_boot`, for a page that comes back while Orbyte is running: it picks up where it was.
+    fn set_back(&mut self) {
+        self.crashed = Value::Null;
+        let ms = |t: Option<Instant>| t.map(|t| t.elapsed().as_millis() as u64);
+        let on = self.studio.as_ref().map_or((false, false), |s| (s.is_live(), s.is_recording()));
+        self.back = json!({ "live": ms(self.began[0]).filter(|_| on.0), "rec": ms(self.began[1]).filter(|_| on.1), "paused": self.paused, "air": self.air });
+        self.set_boot(false);
+        self.back = Value::Null;
     }
-}
-
-impl App {
     fn send(&self, v: Value) {
         if let Some(w) = &self.web {
             // JSON is valid JavaScript apart from two line separators
             let s = v.to_string().replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
             let _ = w.evaluate_script(&format!("window.__orbyte&&window.__orbyte({s})"));
+        }
+    }
+    /// Puts the pages to sleep or wakes them, going by how things are now. The message that asked for it may
+    /// have waited in line while you came back, so it only says that something changed.
+    fn sleep(&mut self) {
+        let on = self.studio.as_ref().is_some_and(|s| s.shared.hidden.load(Relaxed));
+        if on == self.asleep {
+            return;
+        }
+        self.asleep = on;
+        if let Some(w) = &self.web {
+            if !on {
+                let _ = w.set_memory_usage_level(MemoryUsageLevel::Normal);
+            }
+            let _ = w.set_visible(!on);
+        }
+        for d in self.docks.values() {
+            let _ = d.view.set_visible(d.show && !on);
+        }
+    }
+    /// Is a mouse button down on one of our pages right now?
+    fn clicking_page(&self) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, IsChild, WindowFromPoint};
+        let Some(RawWindowHandle::Win32(h)) = self.window.as_ref().and_then(|w| w.window_handle().ok()).map(|h| h.as_raw()) else { return false };
+        let mut at = Default::default();
+        unsafe { [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0) && GetCursorPos(&mut at).is_ok() && IsChild(windows::Win32::Foundation::HWND(h.hwnd.get() as _), WindowFromPoint(at)).as_bool() }
+    }
+    /// A file window that belongs to Orbyte's, so it can't get lost behind it.
+    fn files(&self) -> rfd::FileDialog {
+        let d = rfd::FileDialog::new();
+        match &self.window {
+            Some(w) => d.set_parent(w),
+            None => d,
         }
     }
     fn resize(&mut self, s: PhysicalSize<u32>) {
@@ -615,6 +779,7 @@ impl App {
                 self.docks.remove(&id);
                 match self.dock_page(&id, &src) {
                     Ok(view) => {
+                        self.guard(&view, Who::Dock(id.clone()));
                         self.docks.insert(id.clone(), DockPage { view, src, show: false });
                     }
                     Err(m) => bad = Some(m),
@@ -669,7 +834,7 @@ impl App {
     }
     /// Where each dock's page goes, and whether something is on top of it.
     fn dock_place(&mut self, v: &Value) {
-        let covered = self.studio.as_ref().is_some_and(|s| s.shared.hidden.load(Relaxed));
+        let covered = self.asleep;
         for d in v["l"].as_array().into_iter().flatten() {
             let Some(p) = self.docks.get_mut(d["id"].as_str().unwrap_or("")) else { continue };
             let r: Vec<f64> = d["r"].as_array().into_iter().flatten().filter_map(|n| n.as_f64()).collect();
@@ -798,13 +963,17 @@ impl App {
 
     /// Remember what's going on, so a crash can be picked up again.
     fn note(&mut self, k: &str, v: Value) {
+        if let Some(i) = ["live", "rec"].iter().position(|x| *x == k) {
+            self.began[i] = if v == true { self.began[i].or(Some(Instant::now())) } else { None };
+            self.paused &= i == 0;
+        }
         self.session[k] = v;
         save(SESSION, &self.session);
     }
 
     /// Writes down what the interface starts from.
     fn set_boot(&self, live: bool) {
-        let b = json!({ "saved": self.latest, "accounts": self.accounts.public(), "version": env!("CARGO_PKG_VERSION"), "commands": read_commands(), "crashed": self.crashed, "updates": UPDATE.is_some(), "bench": load("bench.json"), "plugins": plugin_list()["l"], "camera": crate::camera::installed(), "profiles": self.profile_list(), "goLive": live });
+        let b = json!({ "saved": self.latest, "accounts": self.accounts.public(), "version": env!("CARGO_PKG_VERSION"), "commands": read_commands(), "crashed": self.crashed, "updates": UPDATE.is_some(), "bench": load("bench.json"), "plugins": plugin_list()["l"], "camera": crate::camera::installed(), "profiles": self.profile_list(), "goLive": live, "back": self.back });
         *self.boot.lock().unwrap() = format!("window.__ORBYTE={b};");
     }
     fn profile_list(&self) -> Value {
@@ -972,6 +1141,7 @@ impl App {
                     Err(e) => return Err(format!("Settings weren't understood: {e}")),
                 }
                 self.latest = json!({ "S": v["s"], "docks": v["docks"] });
+                self.air = v["air"].clone();
                 self.dirty.get_or_insert(Instant::now());
             }
             "layout" => {
@@ -994,7 +1164,7 @@ impl App {
                 });
             }
             "pick_image" => {
-                let f = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif", "bmp"]).pick_file();
+                let f = self.files().add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif", "bmp"]).pick_file();
                 if let Some(p) = f {
                     let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
                     self.send(json!({ "t": "picked", "id": text("id"), "path": p.to_string_lossy(), "name": name }));
@@ -1057,7 +1227,10 @@ impl App {
                     let _ = w.zoom(v["z"].as_f64().unwrap_or(1.0).clamp(0.5, 3.0));
                 }
             }
-            "pause" => studio.pause(on),
+            "pause" => {
+                studio.pause(on);
+                self.paused = on;
+            }
             "clip" => {
                 let (secs, speed, play) = (v["secs"].as_u64().unwrap_or(30).clamp(3, 60), v["speed"].as_f64().unwrap_or(1.0), v["play"] == true);
                 // Writing the file takes a moment, so it happens off the interface's thread.
@@ -1486,12 +1659,12 @@ impl App {
                 self.profiles_changed();
             }
             "pick_dock" => {
-                if let Some(p) = rfd::FileDialog::new().add_filter("Web pages", &["html", "htm"]).pick_file() {
+                if let Some(p) = self.files().add_filter("Web pages", &["html", "htm"]).pick_file() {
                     self.send(json!({ "t": "picked_dock", "path": p.to_string_lossy(), "name": p.file_stem().unwrap_or_default().to_string_lossy() }));
                 }
             }
             "pick_page" => {
-                if let Some(p) = rfd::FileDialog::new().add_filter("Web pages", &["html", "htm"]).pick_file() {
+                if let Some(p) = self.files().add_filter("Web pages", &["html", "htm"]).pick_file() {
                     self.send(json!({ "t": "picked_page", "path": p.to_string_lossy(), "name": p.file_stem().unwrap_or_default().to_string_lossy() }));
                 }
             }
@@ -1509,7 +1682,7 @@ impl App {
                 self.send(json!({ "t": "page_code", "id": text("id"), "code": code }));
             }
             "pick_video" => {
-                if let Some(p) = rfd::FileDialog::new().add_filter("Videos", &["mp4", "mov", "m4v", "mkv", "webm", "avi", "wmv"]).pick_file() {
+                if let Some(p) = self.files().add_filter("Videos", &["mp4", "mov", "m4v", "mkv", "webm", "avi", "wmv"]).pick_file() {
                     self.send(json!({ "t": "picked_video", "id": text("id"), "path": p.to_string_lossy(), "name": p.file_stem().unwrap_or_default().to_string_lossy() }));
                 }
             }
@@ -1538,7 +1711,7 @@ impl App {
                 self.send(json!({ "t": "plugin_made", "id": id }));
             }
             "plugin_add" => {
-                let Some(z) = rfd::FileDialog::new().add_filter("Orbyte plugin", &["zip"]).pick_file() else { return Ok(true) };
+                let Some(z) = self.files().add_filter("Orbyte plugin", &["zip"]).pick_file() else { return Ok(true) };
                 self.job(async move {
                     let m = tokio::task::spawn_blocking(move || -> Result<_, String> {
                         let tmp = folder().join("plugin.new");
@@ -1575,7 +1748,7 @@ impl App {
             }
             "save_text" => {
                 let ext = text("ext");
-                if let Some(p) = rfd::FileDialog::new().set_file_name(text("name")).add_filter("File", &[ext.as_str()]).save_file() {
+                if let Some(p) = self.files().set_file_name(text("name")).add_filter("File", &[ext.as_str()]).save_file() {
                     std::fs::write(p, text("text")).map_err(|e| format!("Couldn't save it: {e}"))?;
                     self.send(json!({ "t": "toast", "m": "Saved" }));
                 }
@@ -1616,7 +1789,7 @@ impl App {
                 self.send(json!({ "t": "obs_list", "l": l }));
             }
             "obs_import" => {
-                let file = if v["pick"] == true { rfd::FileDialog::new().add_filter("OBS scene collection", &["json"]).pick_file() } else { Some(PathBuf::from(text("path"))) };
+                let file = if v["pick"] == true { self.files().add_filter("OBS scene collection", &["json"]).pick_file() } else { Some(PathBuf::from(text("path"))) };
                 let Some(file) = file else { return Ok(true) };
                 let d: Value = std::fs::read(&file).ok().and_then(|d| serde_json::from_slice(&d).ok()).ok_or("That file couldn't be read")?;
                 // Everything else is in OBS's profile, and its docks are in the program's own settings.
@@ -1651,7 +1824,7 @@ impl App {
                 self.send(json!({ "t": "backups", "l": l }));
             }
             "restore" => {
-                let file = if v["pick"] == true { rfd::FileDialog::new().add_filter("Orbyte backup", &["json"]).pick_file() } else { backups().into_iter().find(|p| p.file_stem().is_some_and(|s| s.to_string_lossy() == text("name"))) };
+                let file = if v["pick"] == true { self.files().add_filter("Orbyte backup", &["json"]).pick_file() } else { backups().into_iter().find(|p| p.file_stem().is_some_and(|s| s.to_string_lossy() == text("name"))) };
                 let Some(file) = file else { return Ok(true) };
                 let d: Value = std::fs::read(&file).ok().and_then(|d| serde_json::from_slice(&d).ok()).filter(|d: &Value| d["S"]["scenes"].is_array()).ok_or("That isn't an Orbyte backup")?;
                 backup(&self.latest);
@@ -1659,7 +1832,7 @@ impl App {
             }
             "export" => {
                 let name = format!("{}.json", stamp().replace("Orbyte", "Orbyte scenes"));
-                if let Some(p) = rfd::FileDialog::new().set_file_name(name).add_filter("Orbyte backup", &["json"]).save_file() {
+                if let Some(p) = self.files().set_file_name(name).add_filter("Orbyte backup", &["json"]).save_file() {
                     std::fs::write(p, serde_json::to_vec_pretty(&self.latest).unwrap_or_default()).map_err(|e| format!("Couldn't save it: {e}"))?;
                     self.send(json!({ "t": "toast", "m": "Saved. Stream keys aren't in this file, so it's safe to share." }));
                 }
@@ -1756,14 +1929,30 @@ impl App {
             let mut adapt: [Adapt; 2] = Default::default();
             let mut plugs = 0u64;
             let (mut own, mut used, mut room, mut pc) = (Own::default(), (0, 0), 0, None::<f64>);
+            let (mut behind, mut slept) = (0u8, 0u32);
             loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                // Asleep, look more often: the window may be in view again without being the one in front.
+                for _ in 0..5 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if sh.hidden.load(Relaxed) && !(sh.state.read().unwrap().eco && capture::covered(windows::Win32::Foundation::HWND(me as _))) {
+                        sh.hidden.store(false, Relaxed);
+                        behind = 0;
+                        let _ = p.send_event(Ev::Covered);
+                    }
+                }
                 beat += 1;
                 let mine = windows::Win32::Foundation::HWND(me as _);
-                let eco = sh.state.read().unwrap().eco;
-                let covered = eco && me != 0 && capture::covered(mine);
+                let eco = sh.state.read().unwrap().eco && me != 0;
+                // Sleep only after two seconds behind something, so switching windows doesn't blink.
+                behind = if eco && capture::covered(mine) { behind.saturating_add(1) } else { 0 };
+                let covered = behind >= 4 || behind > 0 && capture::minimized(mine);
                 if sh.hidden.swap(covered, Relaxed) != covered {
-                    let _ = p.send_event(Ev::Covered(covered));
+                    let _ = p.send_event(Ev::Covered);
+                }
+                // Giving memory back makes the first seconds after waking slow, so wait until you've really left.
+                slept = if covered { slept.saturating_add(1) } else { 0 };
+                if slept == 120 {
+                    let _ = p.send_event(Ev::Rest);
                 }
                 let now = capture::foreground();
                 sh.away.store(now.as_ref().is_some_and(|n| !n.0.eq_ignore_ascii_case("orbyte.exe")), Relaxed);

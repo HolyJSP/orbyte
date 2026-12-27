@@ -10,7 +10,7 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::MediaFoundation::*;
@@ -123,23 +123,34 @@ pub fn windows() -> Vec<Choice> {
     window_list().into_iter().map(|w| Choice { id: format!("win:{}|{}|{}", w.exe, w.class, w.title), name: w.title, note: w.exe }).collect()
 }
 
+/// What someone can see of a window: without the invisible border Windows keeps around it for resizing.
+fn seen(h: HWND) -> Option<[i32; 4]> {
+    let mut r = RECT::default();
+    unsafe { DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as _, std::mem::size_of::<RECT>() as u32) }.ok()?;
+    Some([r.left, r.top, r.right, r.bottom])
+}
+
+pub fn minimized(me: HWND) -> bool {
+    unsafe { IsIconic(me).as_bool() }
+}
+
 /// Is our window minimized, or completely behind the window you're using?
 pub fn covered(me: HWND) -> bool {
+    if minimized(me) {
+        return true;
+    }
     unsafe {
-        if IsIconic(me).as_bool() {
-            return true;
-        }
         let f = GetForegroundWindow();
-        if f.0.is_null() || f == me || GetWindowLongPtrW(f, GWL_EXSTYLE) as u32 & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) != 0 {
+        if f.0.is_null() || f == me || !IsWindowVisible(f).as_bool() || IsIconic(f).as_bool() || GetWindowLongPtrW(f, GWL_EXSTYLE) as u32 & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) != 0 {
             return false;
         }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(f, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
         let w = describe(f);
-        // The desktop and taskbar count as in front, but they sit behind everything.
-        if ["Progman", "WorkerW", "Shell_TrayWnd"].contains(&w.class.as_str()) || w.exe.eq_ignore_ascii_case("orbyte.exe") {
+        if cloaked != 0 || !orbyte_core::cover::hides(&w.exe, &w.class) {
             return false;
         }
-        let (mut a, mut b) = (RECT::default(), RECT::default());
-        GetWindowRect(me, &mut a).is_ok() && GetWindowRect(f, &mut b).is_ok() && b.left <= a.left.max(0) + 8 && b.top <= a.top.max(0) + 8 && b.right >= a.right - 8 && b.bottom >= a.bottom - 8
+        matches!((seen(me), seen(f)), (Some(a), Some(b)) if orbyte_core::cover::inside(a, b))
     }
 }
 
@@ -271,7 +282,11 @@ impl ScreenCapture {
         let size = f.ContentSize()?;
         let a: IDirect3DDxgiInterfaceAccess = f.Surface()?.cast()?;
         let src: ID3D11Texture2D = unsafe { a.GetInterface()? };
-        let (w, h) = (size.Width.min(x.size.Width).max(1) as u32, size.Height.min(x.size.Height).max(1) as u32);
+        // Right after a resize, a picture can still be in a buffer of the old size while it already reports the
+        // new one. Go by the buffer: copying past its end can take the graphics driver down.
+        let mut real = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src.GetDesc(&mut real) };
+        let (w, h) = orbyte_core::cover::part((size.Width, size.Height), (real.Width, real.Height));
         if self.tex.as_ref().is_none_or(|t| (t.1.w, t.1.h) != (w, h)) {
             let t = g.texture(w, h, D3D11_BIND_SHADER_RESOURCE.0 as u32, None)?;
             let web = self.id.starts_with("web:");
@@ -288,6 +303,11 @@ impl ScreenCapture {
         f.Close()?;
         if size != x.size && size.Width > 0 && size.Height > 0 {
             x.size = size;
+            // One that arrived meanwhile is from before the change. Its buffer goes away now.
+            let old = x.fresh.lock().unwrap().take();
+            if let Some(old) = old {
+                let _ = old.Close();
+            }
             x.pool.Recreate(dev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, size)?;
         }
         Ok(())
@@ -399,7 +419,10 @@ pub fn show(shot: &Mutex<Option<Shot>>, tex: &mut Option<(ID3D11Texture2D, Pic)>
         if let Some((t, _)) = tex {
             unsafe {
                 if let Some((from, at, _)) = &s.card {
-                    let part = D3D11_BOX { left: 0, top: 0, front: 0, right: s.w, bottom: s.h, back: 1 };
+                    let mut real = D3D11_TEXTURE2D_DESC::default();
+                    from.GetDesc(&mut real);
+                    let (w, h) = orbyte_core::cover::part((s.w as i32, s.h as i32), (real.Width, real.Height));
+                    let part = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
                     g.ctx.CopySubresourceRegion(&*t, 0, 0, 0, 0, from, *at, Some(&part));
                 } else {
                     g.ctx.UpdateSubresource(&*t, 0, None, s.bgra.as_ptr() as _, s.w * 4, 0);

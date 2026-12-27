@@ -139,23 +139,19 @@ fn run(rx: Receiver<Msg>, log: Logger) -> Result<()> {
                 match x {
                     Msg::Pages(p) => sync(&all, p),
                     Msg::Post(j) => {
-                        for s in all.borrow().slots.values().filter(|s| !matches!(s.page.kind.as_str(), "browser" | "plugin")) {
-                            if let Some(o) = &s.open {
-                                let _ = o.view.PostWebMessageAsJson(&HSTRING::from(&j));
-                            }
+                        for v in views(&all, |s| !matches!(s.page.kind.as_str(), "browser" | "plugin")) {
+                            let _ = v.PostWebMessageAsJson(&HSTRING::from(&j));
                         }
                     }
                     Msg::Plugin(id, j) => {
                         LAST.lock().unwrap().insert(id.clone(), j.clone());
-                        for s in all.borrow().slots.values().filter(|s| s.page.kind == "plugin" && s.page.opt["plugin"] == id.as_str()) {
-                            if let Some(o) = &s.open {
-                                let _ = o.view.PostWebMessageAsJson(&HSTRING::from(&j));
-                            }
+                        for v in views(&all, |s| s.page.kind == "plugin" && s.page.opt["plugin"] == id.as_str()) {
+                            let _ = v.PostWebMessageAsJson(&HSTRING::from(&j));
                         }
                     }
                     Msg::Reload(id) => {
-                        if let Some(o) = all.borrow().slots.get(&id).and_then(|s| s.open.as_ref()) {
-                            let _ = o.view.Reload();
+                        for v in views(&all, |s| s.page.id == id) {
+                            let _ = v.Reload();
                         }
                     }
                     Msg::Show(ids) => {
@@ -179,6 +175,12 @@ fn run(rx: Receiver<Msg>, log: Logger) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The open pages that match. A copy, because WebView2 may call back into us (a page crashed, another one
+/// finished opening) in the middle of any call, and that needs the list too.
+fn views(all: &All, want: impl Fn(&Slot) -> bool) -> Vec<ICoreWebView2> {
+    all.borrow().slots.values().filter(|s| want(s)).filter_map(|s| s.open.as_ref().map(|o| o.view.clone())).collect()
 }
 
 /// The file behind an overlay from this PC. Pasted code is kept as a file too.
@@ -289,7 +291,8 @@ fn create(all: &All, id: String, no: u64) {
         let comp = a.borrow().comp.clone();
         match got.and_then(|c| setup(&a, &comp, c, &page, no)) {
             Ok(o) => {
-                if SHOWN.lock().unwrap().as_ref().is_some_and(|l| !l.contains(&id)) {
+                let away = SHOWN.lock().unwrap().as_ref().is_some_and(|l| !l.contains(&id));
+                if away {
                     let _ = unsafe { o.ctl.SetIsVisible(false) };
                 }
                 if let Some(s) = a.borrow_mut().slots.get_mut(&id) {
@@ -356,9 +359,12 @@ fn plugin_page(all: &All, view: &ICoreWebView2, p: &Page, token: &mut i64) -> Re
         )?;
         let who = p.opt["plugin"].as_str().unwrap_or("").to_string();
         view.add_NavigationCompleted(
-            &NavigationCompletedEventHandler::create(Box::new(move |v, _| match (v, LAST.lock().unwrap().get(&who)) {
-                (Some(v), Some(j)) => v.PostWebMessageAsJson(&HSTRING::from(j)),
-                _ => Ok(()),
+            &NavigationCompletedEventHandler::create(Box::new(move |v, _| {
+                let j = LAST.lock().unwrap().get(&who).cloned();
+                match (v, j) {
+                    (Some(v), Some(j)) => v.PostWebMessageAsJson(&HSTRING::from(j)),
+                    _ => Ok(()),
+                }
             })),
             token,
         )?;
@@ -445,12 +451,18 @@ fn setup(all: &All, comp: &Compositor, c: ICoreWebView2CompositionController, p:
                     if all.borrow().slots.get(&id).is_none_or(|s| s.no != no) {
                         return Ok(());
                     }
-                    let want: Vec<Page> = all.borrow_mut().slots.drain().map(|x| x.1.page).collect();
+                    // Let go of the old pages only after the list is free again.
+                    let old: Vec<Slot> = all.borrow_mut().slots.drain().map(|x| x.1).collect();
+                    let want: Vec<Page> = old.iter().map(|s| s.page.clone()).collect();
+                    drop(old);
                     ITEMS.lock().unwrap().clear();
                     PID.store(0, Relaxed);
                     {
                         let mut a = all.borrow_mut();
-                        (a.env, a.asked) = (None, false);
+                        a.asked = false;
+                        let env = a.env.take();
+                        drop(a);
+                        drop(env);
                     }
                     sync(&all, want);
                 } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED

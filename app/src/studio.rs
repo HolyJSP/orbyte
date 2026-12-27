@@ -372,6 +372,7 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
     let mut cam: Option<crate::camera::Camera> = None;
     let mut last_cam = 0;
     let mut on_pages: Vec<String> = vec![];
+    let mut checked = Instant::now();
     fast_thread("Capture");
 
     while !sh.quit.load(Relaxed) {
@@ -394,6 +395,11 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
                     }
                 }
             }
+        }
+        // The graphics card can be taken away while nothing is being shown, for example when a game crashes it.
+        if checked.elapsed() > Duration::from_secs(1) {
+            checked = Instant::now();
+            unsafe { g.dev.GetDeviceRemovedReason() }?;
         }
         let st = sh.state.read().unwrap().clone();
         let now = sh.us();
