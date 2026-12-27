@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<script src="/sdk.js"></script>
+<style>
+  body { margin: 0; padding: 8px; color: #fff; font: 600 24px/1.2 system-ui, sans-serif }
+  #box { padding: 18px 20px; border-radius: 14px; background: #0e1117 }
+  h1 { margin: 0 0 14px; font-size: 28px; line-height: 1.2; overflow-wrap: anywhere }
+  .o { position: relative; display: flex; justify-content: space-between; gap: 16px; margin-bottom: 8px; padding: 11px 14px; border-radius: 9px; background: #232a36; overflow: hidden }
+  .o i { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--c); opacity: .55; transition: width .4s ease-out }
+  .o span { position: relative; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+  .o b { position: relative; flex: none; font-variant-numeric: tabular-nums }
+  .o.won { outline: 3px solid #fff; outline-offset: -3px }
+  p { display: flex; justify-content: space-between; margin: 12px 0 0; font-size: 20px; color: #c3cad6; font-variant-numeric: tabular-nums }
+  [hidden] { display: none !important }
+  @media (prefers-reduced-motion: reduce) { .o i { transition: none } }
+</style>
+<div id="box" hidden><h1></h1><div id="opts"></div><p><span id="how"></span><span id="left"></span></p></div>
+<script>
+  const $ = id => document.getElementById(id);
+  let poll = null;
+  function tick() {
+    if (!poll) return;
+    const s = Math.max(0, Math.ceil((poll.ends - Date.now()) / 1000));
+    $('left').textContent = !poll.open ? 'Closed' : s ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : 'Last votes';
+  }
+  orbyte.on('message', m => {
+    poll = m?.poll || null;
+    $('box').hidden = !poll;
+    if (!poll) return;
+    document.body.style.setProperty('--c', orbyte.settings.color);
+    document.querySelector('h1').textContent = poll.q;
+    const all = poll.opts.reduce((a, o) => a + o.n, 0), most = Math.max(...poll.opts.map(o => o.n));
+    const box = $('opts');
+    // Keep the rows, so the bars slide instead of jumping.
+    while (box.children.length > poll.opts.length) box.lastChild.remove();
+    while (box.children.length < poll.opts.length) box.insertAdjacentHTML('beforeend', '<div class="o"><i></i><span></span><b></b></div>');
+    poll.opts.forEach((o, i) => {
+      const e = box.children[i], share = all ? Math.round(o.n / all * 100) : 0;
+      e.querySelector('i').style.width = share + '%';
+      e.querySelector('span').textContent = `${i + 1}  ${o.text}`;
+      e.querySelector('b').textContent = share + '%';
+      e.classList.toggle('won', !poll.open && all > 0 && o.n === most);
+    });
+    $('how').textContent = poll.open ? 'Type a number in chat' : `${all} vote${all === 1 ? '' : 's'}`;
+    tick();
+  });
+  setInterval(tick, 250);
+</script>
