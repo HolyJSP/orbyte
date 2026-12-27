@@ -296,7 +296,7 @@ Press F7, or **Mark** in Controls, when something good happens while you're live
 - **With a delay:** the stream's time is where viewers see the moment, so it's filled in once they get there. If you remove the delay before then, the mark says viewers didn't see it.
 - **On Twitch:** if you're signed in and streaming there, Orbyte also adds a stream marker when viewers reach the moment. Twitch only takes them when **Store past broadcasts** is on. Turn this off in **Settings → Clips**.
 
-If a game needs F7, pick another key in **Settings → Hotkeys**.
+Pick another key, or none, in **Settings → Clips** or **Settings → Hotkeys**.
 
 ## Phone and Stream Deck
 
