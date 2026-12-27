@@ -178,13 +178,14 @@ impl YouTube {
     }
 
     /// Get a broadcast ready that goes live by itself when your video arrives. `privacy` is public,
-    /// unlisted or private.
-    pub async fn prepare(&mut self, title: &str, privacy: &str, category: &str) -> Result<(), String> {
+    /// unlisted or private. Returns the link to watch it, which is empty for a private one.
+    pub async fn prepare(&mut self, title: &str, privacy: &str, category: &str) -> Result<String, String> {
+        let link = |id: &Value, privacy: &str| id.as_str().filter(|_| privacy != "private").map_or(String::new(), |id| format!("https://www.youtube.com/watch?v={id}"));
         let title: String = title.chars().filter(|c| !"<>".contains(*c)).take(100).collect();
         let title = if title.trim().is_empty() { "Live now".to_string() } else { title };
         let (stream, _) = self.key().await?;
         for status in ["active", "upcoming"] {
-            let v = self.get("/liveBroadcasts", &[("part", "id,snippet,contentDetails"), ("broadcastStatus", status), ("broadcastType", "all"), ("maxResults", "50")]).await?;
+            let v = self.get("/liveBroadcasts", &[("part", "id,snippet,contentDetails,status"), ("broadcastStatus", status), ("broadcastType", "all"), ("maxResults", "50")]).await?;
             let mine = |b: &&Value| b["contentDetails"]["boundStreamId"] == stream.as_str() && (status == "active" || b["contentDetails"]["enableAutoStart"] == true);
             if let Some(b) = v["items"].as_array().into_iter().flatten().find(mine) {
                 self.chat = b["snippet"]["liveChatId"].as_str().map(String::from);
@@ -197,7 +198,7 @@ impl YouTube {
                     }
                     self.call(Method::PUT, "/liveBroadcasts", &[("part", "snippet")], Some(body)).await?;
                 }
-                return Ok(());
+                return Ok(link(&b["id"], b["status"]["privacyStatus"].as_str().unwrap_or("")));
             }
         }
         let privacy = if ["public", "unlisted", "private"].contains(&privacy) { privacy } else { "unlisted" };
@@ -210,7 +211,7 @@ impl YouTube {
         let id = b["id"].as_str().ok_or("YouTube didn't make the stream page")?;
         self.call(Method::POST, "/liveBroadcasts/bind", &[("part", "id,contentDetails"), ("id", id), ("streamId", &stream)], None).await?;
         self.chat = b["snippet"]["liveChatId"].as_str().map(String::from);
-        Ok(())
+        Ok(link(&b["id"], privacy))
     }
 
     /// Changes the stream that's live now. False when there isn't one: the next one gets them.
@@ -501,6 +502,95 @@ impl X {
     }
 }
 
+// ── Discord ──
+
+/// Announces your stream in a Discord channel, through a webhook you make there. Anyone with its
+/// link can post in that channel, so it's kept like a password and left out of every message here.
+pub struct Discord {
+    pub http: reqwest::Client,
+    pub api: String,
+    /// "id/token"
+    hook: String,
+    thread: Option<String>,
+}
+impl Discord {
+    /// Takes the link Discord's "Copy Webhook URL" button gives.
+    pub fn new(link: &str) -> Result<Discord, String> {
+        let bad = "That isn't a Discord webhook link. It starts with https://discord.com/api/webhooks/";
+        let u = url::Url::parse(link.trim()).map_err(|_| bad)?;
+        let host = u.host_str().unwrap_or("");
+        let ours = ["discord.com", "discordapp.com"].iter().any(|d| host == *d || ["ptb", "canary"].iter().any(|s| host == format!("{s}.{d}")));
+        let number = |s: &str| !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit());
+        let mut p: Vec<&str> = u.path().split('/').filter(|p| !p.is_empty()).collect();
+        if p.get(1).is_some_and(|v| v.strip_prefix('v').is_some_and(number)) {
+            p.remove(1); // /api/v10/webhooks
+        }
+        let ["api", "webhooks", id, token] = p[..] else { return Err(bad.into()) };
+        if u.scheme() != "https" || !ours || !number(id) || token.is_empty() || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err(bad.into());
+        }
+        let thread = u.query_pairs().find(|(k, v)| k == "thread_id" && number(v)).map(|(_, v)| v.into_owned());
+        Ok(Discord { http: reqwest::Client::new(), api: "https://discord.com/api/v10".into(), hook: format!("{id}/{token}"), thread })
+    }
+    fn link(&self) -> String {
+        format!("{}/webhooks/{}", self.api, self.hook)
+    }
+    /// The webhook's name, which is who the messages come from. Posts nothing.
+    pub async fn name(&self) -> Result<String, String> {
+        let r = self.http.get(self.link()).timeout(Duration::from_secs(15)).send().await.map_err(|_| "Couldn't reach Discord")?;
+        let code = r.status().as_u16();
+        let v: Value = r.json().await.unwrap_or(Value::Null);
+        if code != 200 {
+            return Err(refused(code, &v));
+        }
+        Ok(v["name"].as_str().unwrap_or("Webhook").into())
+    }
+    /// `ping` is "here", "everyone", a role's number, or empty. Nothing else in the text can ping
+    /// anyone, so a title with @everyone in it stays quiet.
+    pub async fn post(&self, text: &str, ping: &str) -> Result<(), String> {
+        let (who, allow) = match ping {
+            "" => (String::new(), json!({ "parse": [] })),
+            "here" | "everyone" => (format!("@{ping} "), json!({ "parse": ["everyone"] })),
+            r if r.len() <= 20 && r.bytes().all(|b| b.is_ascii_digit()) => (format!("<@&{r}> "), json!({ "parse": [], "roles": [r] })),
+            _ => return Err("A role ID is only numbers. Copy it again from Discord.".into()),
+        };
+        // Pinging everyone is allowed by kind, not by place, so take it out of your own text.
+        let text = text.trim().replace("@everyone", "@\u{200b}everyone").replace("@here", "@\u{200b}here");
+        let text: String = format!("{who}{text}").chars().take(2000).collect();
+        let mut q = vec![("wait", "true")];
+        if let Some(t) = &self.thread {
+            q.push(("thread_id", t));
+        }
+        let body = json!({ "content": text, "allowed_mentions": allow });
+        let mut again = true;
+        loop {
+            let r = self.http.post(self.link()).query(&q).json(&body).timeout(Duration::from_secs(15)).send().await;
+            let r = r.map_err(|e| if e.is_timeout() { "Discord didn't answer, so check the channel before trying again" } else { "Couldn't reach Discord" })?;
+            let code = r.status().as_u16();
+            if r.status().is_success() {
+                return Ok(());
+            }
+            let v: Value = r.json().await.unwrap_or(Value::Null);
+            // Refused for being too fast, so it's safe to send again.
+            let wait = v["retry_after"].as_f64().unwrap_or(1.0);
+            if code == 429 && again && (0.0..=30.0).contains(&wait) {
+                again = false;
+                tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+                continue;
+            }
+            return Err(refused(code, &v));
+        }
+    }
+}
+fn refused(code: u16, v: &Value) -> String {
+    match (code, v["code"].as_u64()) {
+        (401 | 404, _) => "That webhook doesn't exist any more. Make a new one in Discord and paste its link.".into(),
+        (_, Some(220_001)) => "That webhook is for a forum channel. Choose a text channel for it in Discord.".into(),
+        (429, _) => "Discord says this webhook is posting too often. Try again in a minute.".into(),
+        _ => format!("Discord said no ({code}): {}", v["message"].as_str().unwrap_or("no reason given")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,7 +668,8 @@ mod tests {
         assert_eq!((c.user_code.as_str(), c.url.as_str()), ("ABC-DEF", "https://www.google.com/device"));
         y.finish(&c).await.unwrap();
         assert_eq!((y.login.name.as_str(), y.login.refresh.as_str()), ("Joe", "R"));
-        y.prepare("Ranked <3 until 10", "public", "20").await.unwrap();
+        assert_eq!(y.prepare("Ranked <3 until 10", "public", "20").await.unwrap(), "https://www.youtube.com/watch?v=B1");
+        assert_eq!(y.prepare("Practice", "private", "").await.unwrap(), "");
         y.say("hello").await.unwrap();
         y.login.expires_at = 0;
         y.say("again").await.unwrap(); // renews first
@@ -658,6 +749,62 @@ mod tests {
         x.login.expires_at = 0;
         assert!(x.renew().await.unwrap() && x.login.refresh == "R2");
         assert!(log.lock().unwrap().iter().any(|l| l.contains(r#"POST /tweets {"text":"Live now! https://twitch.tv/me"}"#)));
+    }
+
+    #[test]
+    fn knows_a_discord_webhook() {
+        for good in ["https://discord.com/api/webhooks/123/aB-_9", " https://canary.discord.com/api/v10/webhooks/123/aB-_9/ ", "https://discordapp.com/api/webhooks/123/aB-_9?thread_id=77"] {
+            let d = Discord::new(good).unwrap();
+            assert_eq!(d.link(), "https://discord.com/api/v10/webhooks/123/aB-_9");
+            assert_eq!(d.thread.is_some(), good.contains("thread"));
+        }
+        for bad in ["", "hello", "http://discord.com/api/webhooks/1/a", "https://discord.com.evil.example/api/webhooks/1/a", "https://evil.example/api/webhooks/1/a", "https://discord.gg/abc", "https://discord.com/api/webhooks/1", "https://discord.com/api/webhooks/x/a", "https://discord.com/api/webhooks/1/a%2Fb", "https://discord.com/api/webhooks/1/a/slack"] {
+            assert!(Discord::new(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn announces_in_discord() {
+        let slow = Mutex::new(0);
+        let (url, log) = site(move |line, body| {
+            if line.starts_with("GET ") {
+                return (200, json!({ "id": "1", "name": "Going live" }));
+            }
+            if body.contains("slow") {
+                let mut n = slow.lock().unwrap();
+                *n += 1;
+                return if *n == 1 { (429, json!({ "retry_after": 0.01 })) } else { (200, json!({})) };
+            }
+            match body {
+                b if b.contains("busy") => (429, json!({ "retry_after": 900 })),
+                b if b.contains("gone") => (404, json!({ "code": 10015 })),
+                b if b.contains("forum") => (400, json!({ "code": 220001 })),
+                _ => (200, json!({})),
+            }
+        })
+        .await;
+        let mut d = Discord::new("https://discord.com/api/webhooks/1/tok?thread_id=77").unwrap();
+        d.api = url;
+        assert_eq!(d.name().await.unwrap(), "Going live");
+        d.post("Hi @everyone", "").await.unwrap();
+        d.post("Hi", "here").await.unwrap();
+        d.post("Hi", "42").await.unwrap();
+        d.post("slow", "").await.unwrap();
+        assert!(d.post("Hi", "42>").await.is_err());
+        for (t, e) in [("busy", "too often"), ("gone", "any more"), ("forum", "forum channel")] {
+            let m = d.post(t, "").await.unwrap_err();
+            assert!(m.contains(e) && !m.contains("tok"), "{m}");
+        }
+        d.api = "http://127.0.0.1:1".into();
+        assert_eq!(d.post("Hi", "").await.unwrap_err(), "Couldn't reach Discord");
+        let l = log.lock().unwrap();
+        let sent = |n: usize| serde_json::from_str::<Value>(l[n].split_once(' ').unwrap().1.split_once(' ').unwrap().1).unwrap();
+        assert!(l[1].starts_with("POST /webhooks/1/tok?wait=true&thread_id=77 "), "{}", l[1]);
+        assert_eq!(sent(1), json!({ "content": "Hi @\u{200b}everyone", "allowed_mentions": { "parse": [] } }));
+        assert_eq!(sent(2), json!({ "content": "@here Hi", "allowed_mentions": { "parse": ["everyone"] } }));
+        assert_eq!(sent(3), json!({ "content": "<@&42> Hi", "allowed_mentions": { "parse": [], "roles": ["42"] } }));
+        assert_eq!(l.iter().filter(|l| l.contains("slow")).count(), 2);
+        assert_eq!(l.iter().filter(|l| l.contains("busy")).count(), 1);
     }
 
     #[tokio::test]

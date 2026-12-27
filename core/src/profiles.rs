@@ -109,6 +109,9 @@ pub fn copy(saved: &Value, logins: &[&str]) -> Value {
     if let Some(x) = s.get_mut("xset").filter(|x| x.is_object()) {
         (x["on"], x["at"]) = (json!(false), json!(0));
     }
+    if let Some(d) = s.get_mut("dset").filter(|d| d.is_object()) {
+        (d["on"], d["at"], d["ping"], d["role"]) = (json!(false), json!(0), json!(""), json!(""));
+    }
     if let Some(v) = s.get_mut("vcam").filter(|x| x.is_object()) {
         v["on"] = json!(false);
     }
@@ -157,10 +160,11 @@ mod tests {
     }
     #[test]
     fn a_copy_leaves_the_account_behind() {
-        let c = copy(&json!({ "docks": 1, "S": { "scenes": [1], "dest": { "twitch": true }, "title": "x", "acts": [1], "xset": { "on": true, "at": 5, "text": "t" }, "webdocks": [
+        let c = copy(&json!({ "docks": 1, "S": { "scenes": [1], "dest": { "twitch": true }, "title": "x", "acts": [1], "xset": { "on": true, "at": 5, "text": "t" }, "dset": { "on": true, "at": 5, "text": "d", "ping": "role", "role": "42" }, "webdocks": [
             { "kind": "url", "src": "https://www.twitch.tv/popout/JSP/chat" }, { "kind": "url", "src": "https://jspfans.com/" }, { "kind": "html", "src": "jsp" }] } }), &["jsp", ""]);
         let s = &c["S"];
         assert_eq!((&s["dest"], &s["title"], &s["scenes"], &c["docks"]), (&json!({}), &json!(""), &json!([1]), &json!(1)));
         assert_eq!((&s["xset"]["on"], &s["xset"]["text"], s["webdocks"].as_array().unwrap().len()), (&json!(false), &json!("t"), 2));
+        assert_eq!(s["dset"], json!({ "on": false, "at": 0, "text": "d", "ping": "", "role": "" }));
     }
 }

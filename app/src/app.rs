@@ -1212,7 +1212,7 @@ impl App {
                     self.job(async move {
                         let mut y = y.lock().await;
                         let Some(y) = y.as_mut() else { return Ok(None) };
-                        y.prepare(&title, &privacy, category).await.map(|_| Some(json!({ "t": "details", "live": true, "r": [{ "site": "youtube", "ok": true }] }))).map_err(|e| format!("Your video is on its way to YouTube, but its page isn't ready. {e}"))
+                        y.prepare(&title, &privacy, category).await.map(|url| Some(json!({ "t": "details", "live": true, "r": [{ "site": "youtube", "ok": true, "url": url }] }))).map_err(|e| format!("Your video is on its way to YouTube, but its page isn't ready. {e}"))
                     });
                 }
                 let rest: Vec<String> = sites.into_iter().filter(|s| s == "twitch" || s == "kick").collect();
@@ -1670,6 +1670,47 @@ impl App {
                     }
                     x.post(&m).await?;
                     Ok(Some(json!({ "t": "x_posted" })))
+                });
+            }
+            // Checks the webhook first, then keeps it on this thread, where the profile can't change halfway.
+            "discord_link" => {
+                let (link, was, p) = (text("url").trim().to_string(), accounts::profile(), self.proxy.clone());
+                let d = sites::Discord::new(&link)?;
+                self.job(async move {
+                    let name = d.name().await?;
+                    let _ = p.send_event(Ev::Ipc(json!({ "t": "discord_keep", "url": link, "name": name, "profile": was })));
+                    Ok(None)
+                });
+            }
+            "discord_keep" => {
+                if text("profile") == accounts::profile() {
+                    sites::Discord::new(&text("url"))?;
+                    accounts::set_secret("discord-webhook", &text("url"))?;
+                    self.accounts.discord_name = text("name");
+                    self.accounts_changed();
+                    self.send(json!({ "t": "discord_linked" }));
+                }
+            }
+            "discord_unlink" => {
+                accounts::set_secret("discord-webhook", "")?;
+                self.accounts.discord_name.clear();
+                self.accounts_changed();
+            }
+            "discord_post" => {
+                let (m, ping, test, was) = (text("text"), text("ping"), v["test"] == true, accounts::profile());
+                let link = accounts::secret("discord-webhook");
+                self.job(async move {
+                    let r = async {
+                        if m.trim().is_empty() {
+                            return Err("Write a message first".to_string());
+                        }
+                        sites::Discord::new(&link.ok_or("Connect Discord first, in Settings, Connections")?)?.post(&m, &ping).await
+                    }
+                    .await;
+                    if accounts::profile() != was {
+                        return Ok(None); // another profile is showing now
+                    }
+                    Ok(Some(json!({ "t": "discord_posted", "test": test, "error": r.err() })))
                 });
             }
             "yt_privacy" => {

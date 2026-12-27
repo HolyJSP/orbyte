@@ -21,6 +21,8 @@ pub struct Accounts {
     /// Names shown for the YouTube and Kick sign-ins.
     pub youtube_name: String,
     pub kick_name: String,
+    /// What the Discord webhook is called. Its link is a secret.
+    pub discord_name: String,
     // From 0.2, turned into sites when loaded.
     #[serde(skip_serializing)]
     other_url: String,
@@ -66,7 +68,7 @@ fn slot_name(profile: &str, slot: &str) -> String {
 }
 /// Removes every sign-in and key of a profile that's being deleted.
 pub fn forget(profile: &str, a: &Accounts) {
-    let fixed = ["twitch-signin", "youtube-signin", "kick-signin", "x-signin", "youtube-api", "streamelements", "twitch", "youtube"];
+    let fixed = ["twitch-signin", "youtube-signin", "kick-signin", "x-signin", "discord-webhook", "youtube-api", "streamelements", "twitch", "youtube"];
     for slot in fixed.into_iter().chain(a.sites.iter().map(|s| s.id.as_str())).filter(|s| *s != "remote") {
         if let Ok(e) = keyring::Entry::new("Orbyte", &slot_name(profile, slot)) {
             let _ = e.delete_credential();
@@ -123,7 +125,7 @@ impl Accounts {
         let sites: Vec<Value> = self.sites.iter().map(|s| json!({ "id": s.id, "kind": s.kind, "name": s.name, "url": s.url, "pic": s.pic, "has": secret(&s.id).is_some() })).collect();
         json!({ "clientId": self.client_id, "login": self.login, "signin": secret("twitch-signin").is_some(), "stale": tokens().is_some_and(|t| t.scope_version < orbyte_core::twitch::SCOPE_VERSION),
             "ytSign": secret("youtube-signin").is_some(), "ytName": self.youtube_name, "ytPrivacy": if self.youtube_privacy.is_empty() { "unlisted" } else { &self.youtube_privacy },
-            "kickSign": secret("kick-signin").is_some(), "kickName": self.kick_name, "xSign": secret("x-signin").is_some(),
+            "kickSign": secret("kick-signin").is_some(), "kickName": self.kick_name, "xSign": secret("x-signin").is_some(), "discord": secret("discord-webhook").is_some(), "discordName": self.discord_name,
             "kick": self.kick_room, "youtube": self.youtube, "hasYoutube": secret("youtube-api").is_some(), "hasStreamelements": secret("streamelements").is_some(), "sites": sites })
     }
 

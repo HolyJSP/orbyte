@@ -206,6 +206,12 @@ A custom dock can't see or control Orbyte. To make something that can, build a p
 
 Settings, Plugins, **Post on X**. **Open it for me** is free: X opens with your post written, and you press Post. **Post by itself** needs your own X developer app, and X charges that account for each post, more with a link. It waits 20 seconds after you go live so you can cancel, and posts at most once every 3 hours.
 
+## Announce in Discord
+
+Settings, Connections, **Announce in Discord when you go live**. In Discord, open a channel's settings, then Integrations, Webhooks, make one, and paste its link into Orbyte. It's free and needs no bot. Orbyte posts your message there 20 seconds after you go live, so you can cancel, and at most once every 3 hours. If you start with a delay, it waits for that too.
+
+`{title}`, `{game}` and `{links}` fill themselves in. `{links}` lists your Twitch, YouTube and Kick pages for the sites you're live on, when Orbyte knows them from your sign-ins. It can notify nobody, @here, @everyone or one role. Each profile has its own webhook.
+
 ## Layouts
 
 In the Docks menu: Simple, Everyday, Pro and Tournament, or save your own. Tournament offers the **Scoreboard** plugin, with team names, scores and a best-of count.
