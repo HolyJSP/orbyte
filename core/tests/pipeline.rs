@@ -480,7 +480,7 @@ fn understands_plugins_and_videos() {
 fn bundled_plugins_load() {
     let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/plugin/samples");
     let l = orbyte_core::plugins::list(&d);
-    assert_eq!(l.len(), 5);
+    assert_eq!(l.len(), 8);
     for (name, m, _) in l {
         assert!(m.is_ok(), "{name}: {m:?}");
     }

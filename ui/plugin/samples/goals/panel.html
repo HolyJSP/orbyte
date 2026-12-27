@@ -1,0 +1,75 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="/sdk.css">
+<script src="/sdk.js"></script>
+<style>
+  .goal { padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--orbyte-line) }
+  .goal .row { margin-bottom: 6px }
+  .bar { height: 6px; border-radius: 3px; background: var(--orbyte-field); overflow: hidden }
+  .bar i { display: block; height: 100%; background: var(--orbyte-accent) }
+  input { min-width: 0 } button { min-width: 36px; flex: none }
+  form { display: grid; gap: 6px } label { display: grid; gap: 4px; font-size: 12px; color: var(--orbyte-muted); flex: 1; min-width: 0 }
+  label input, label select { font-size: 14px; color: var(--orbyte-text) }
+  [hidden] { display: none !important }
+</style>
+<div id="goals"></div>
+<div id="skipped" hidden><p class="muted"></p><p><button>Clear this note</button></p></div>
+<form id="new">
+  <h3>New goal</h3>
+  <label>What to count<select id="kind"><option value="follows">Follows</option><option value="subs">New subs and members</option><option value="bits">Bits</option><option value="tips">Tips</option><option value="own">Something of your own</option></select></label>
+  <label>Name on stream<input id="name" maxlength="40" autocomplete="off"></label>
+  <div class="row"><label>Start at<input id="now" type="number" min="0" step="any" value="0"></label><label>Goal<input id="target" type="number" min="1" step="any" value="50" required></label></div>
+  <button type="button" class="primary" id="go">Add goal</button>
+</form>
+<p class="muted" id="full" hidden>You have four goals, which is the most. Remove one to add another.</p>
+<script type="module">
+  const $ = id => document.getElementById(id);
+  let n = 0;
+  const ask = x => orbyte.storage.set('ask', { ...x, at: Date.now() + n++ / 1000 }).catch(e => orbyte.ui.toast(e.message));
+  const make = (tag, props = {}, ...kids) => {
+    const e = Object.assign(document.createElement(tag), props);
+    e.append(...kids);
+    return e;
+  };
+  function card(g) {
+    const field = (key, label, more) => {
+      const i = make('input', { ariaLabel: label, autocomplete: 'off', onchange: () => ask({ do: 'set', id: g.id, key, value: i.value }), ...more });
+      i.dataset.key = key;
+      return i;
+    };
+    const button = (text, label, x) => make('button', { textContent: text, ariaLabel: label, title: label, onclick: () => ask({ id: g.id, ...x }) });
+    const e = make('div', { className: 'goal' },
+      make('div', { className: 'row' }, field('name', 'Name on stream', { maxLength: 40 }), button('×', 'Remove this goal', { do: 'remove' })),
+      make('div', { className: 'row' }, button('−', 'One less', { do: 'add', by: -1 }), field('now', 'So far', { type: 'number', min: 0, step: 'any' }), 'of', field('target', 'Goal', { type: 'number', min: 1, step: 'any' }), button('+', 'One more', { do: 'add', by: 1 })),
+      make('div', { className: 'bar' }, make('i')));
+    e.dataset.id = g.id;
+    return e;
+  }
+  function draw({ goals = [], skipped = [] }) {
+    const box = $('goals');
+    for (const e of [...box.children]) if (!goals.some(g => String(g.id) === e.dataset.id)) e.remove();
+    for (const g of goals) {
+      let e = [...box.children].find(e => e.dataset.id === String(g.id));
+      if (!e) box.append(e = card(g));
+      // Leave the box you're typing in alone.
+      for (const i of e.querySelectorAll('input')) if (i !== document.activeElement) i.value = g[i.dataset.key];
+      e.querySelector('i').style.width = Math.min(100, g.now / g.target * 100) + '%';
+    }
+    $('new').hidden = goals.length >= 4;
+    $('full').hidden = goals.length < 4;
+    $('skipped').hidden = !skipped.length;
+    $('skipped').querySelector('p').textContent = `Not counted, because of the currency: ${skipped.map(s => `${s.money} from ${s.who}`).join(', ')}`;
+  }
+  $('skipped').querySelector('button').onclick = () => ask({ do: 'forget' });
+  // Plugin pages can't submit forms, so the button and Enter do it.
+  $('new').onkeydown = e => { if (e.key === 'Enter' && e.target.matches('input')) { e.preventDefault(); $('go').click() } };
+  $('go').onclick = () => {
+    if (!$('new').reportValidity()) return;
+    ask({ do: 'new', kind: $('kind').value, name: $('name').value, now: $('now').value, target: $('target').value });
+    $('name').value = '';
+    $('now').value = 0;
+  };
+  orbyte.on('storage', draw);
+  await orbyte.ready;
+  draw(await orbyte.storage.all());
+</script>

@@ -1,12 +1,12 @@
 /** Types for Orbyte plugins (version 1). Editors such as VS Code use this file for hints. */
 type Rank = 0 | 1 | 2 | 3; // everyone, subs, VIPs, mods and you
-interface ChatMessage { site: 'twitch' | 'youtube' | 'kick'; who: string; text: string; rank: Rank }
+interface ChatMessage { site: 'twitch' | 'youtube' | 'kick'; who: string; /** The site's own number for this person. Names can repeat on YouTube. Empty if the site didn't say. */ uid: string; text: string; rank: Rank }
 interface CommandMessage extends ChatMessage { /** The words after the command. */ args: string[] }
 interface Activity { site: string; kind: 'follow' | 'sub' | 'resub' | 'member' | 'gift' | 'cheer' | 'tip' | 'superchat' | 'raid' | 'redeem'; who: string; line: string; text?: string; n?: number; money?: string }
 interface Scene { id: string; name: string; current: boolean }
 interface Source { id: string; name: string; type: string; shown: boolean }
 interface Channel { id: string; name: string; volume: number; muted: boolean; mic: boolean }
-interface StreamInfo { live: boolean; recording: boolean; /** Seconds. */ liveFor: number; title: string; sites: string[]; dropped: number }
+interface StreamInfo { live: boolean; recording: boolean; /** Seconds. */ liveFor: number; title: string; sites: string[]; dropped: number; /** How many seconds viewers are behind, from Rewind Delay. */ delay: number }
 
 interface Events {
   ready: Orbyte;
@@ -30,7 +30,7 @@ interface Orbyte {
   scenes: { list(): Promise<Scene[]>; current(): Promise<Scene>; go(idOrName: string): Promise<void> };
   sources: { list(scene?: string): Promise<Source[]>; show(idOrName: string, on: boolean): Promise<void>; text(idOrName: string, text: string): Promise<void> };
   audio: { list(): Promise<Channel[]>; mute(idOrName: string, on: boolean): Promise<void>; volume(idOrName: string, percent: number): Promise<void> };
-  chat: { say(text: string, site?: 'twitch' | 'youtube' | 'kick'): Promise<void> };
+  chat: { say(text: string, site?: 'twitch' | 'youtube' | 'kick' | 'live'): Promise<void> };
   commands: {
     on(name: string, f: (m: CommandMessage) => void): () => void;
     on(name: string, options: { who?: 'everyone' | 'subs' | 'vips' | 'mods'; /** Seconds between uses. */ wait?: number }, f: (m: CommandMessage) => void): () => void;
