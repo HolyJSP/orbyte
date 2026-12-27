@@ -628,4 +628,5 @@ textarea.code{width:100%;padding:10px 12px;background:var(--in);color:var(--text
 .d-preview.off .stagebox{border-radius:var(--rs);background:var(--well)}.d-preview.off .stagebox>:not(#prevoff){display:none!important}
 #chat .actl{padding:0}#chat .actl button{display:flex;gap:7px;align-items:flex-start;width:100%;padding:4px 6px;text-align:left;border-radius:inherit;outline-offset:-2px}#chat .actl time{margin:1px 0 0}#chat .actl span{min-width:0}
 @media(hover:hover) and (pointer:fine){#chat .actl button:hover{background:var(--hov)}}
+.recap{gap:20px 12px;margin:16px 0}.recap>div{min-width:0}.recap b{overflow-wrap:anywhere}.recap small{display:block}
 #marks{flex:1;margin:0 -4px}.arow .mt{display:flex;flex-wrap:wrap;gap:0 12px}
