@@ -1,3 +1,14 @@
+Activity is part of the chat now, with times. Give it its own dock from the activity button in Chat.
+F8 saves a clip of the last 45 seconds.
+Delay, Auto scenes and Chat bot are tabs behind Controls, so Scenes and Sources have more room.
+Hiding the preview keeps its dock and says it's hidden.
+Fixed: a crash that could happen when a game changed size, such as switching out of full screen.
+Fixed: a crash when a web overlay's browser stopped.
+If Orbyte's window has a problem it comes back by itself, and your stream or recording keeps going.
+Crash reports now say where the crash happened.
+Fixed: clicks that did nothing after switching back to Orbyte from another window.
+Fixed: Orbyte going blank on a second screen while a game filled the main one.
+File windows stay in front of Orbyte.
 Use HTML as an overlay: pick a file, paste code or start from an example. Files update on stream when you save them.
 Orbyte checks for new versions when it opens, and from Help > Check for updates.
 There's an installer now, with shortcuts and a clean uninstall.

@@ -2,7 +2,7 @@
 
 Streaming and recording studio for Windows, written in Rust. MIT licensed. Support: https://discord.gg/CqbzRCGZBA
 
-**Version 0.17.0 is an early test build.** Record something first, then try a real stream.
+**Version 0.18.0 is an early test build.** Record something first, then try a real stream.
 
 ## Run it
 
@@ -150,7 +150,7 @@ While another app is in front, the preview slows down to leave room for your gam
 
 ## Hiding the preview
 
-Press the eye on the **Preview** dock, use **View > Show the preview**, or set a key in Settings > Hotkeys. The other docks take the space. Press **Preview hidden** at the bottom to bring it back to the same spot. Viewers and recordings aren't affected, and Orbyte stops drawing the preview, which saves graphics power while you play. Turning on studio mode shows the preview again.
+Press the eye on the **Preview** dock, use **View > Show the preview**, or set a key in Settings > Hotkeys. The dock stays and says **Preview hidden**. Press **Show it** to bring the picture back. Viewers and recordings aren't affected, and Orbyte stops drawing the preview, which saves graphics power while you play. Turning on studio mode shows the preview again.
 
 ## Coming from OBS
 
@@ -174,7 +174,7 @@ Type any delay up to an hour, in seconds or minutes. **Start streams with** sets
 
 - **Emotes:** 7TV, BetterTTV, FrankerFaceZ, Twitch and Kick show as pictures, in the Chat dock and the on-stream chat box. Type part of a name and press Tab to finish it.
 - **Mod tools:** point at a message to remove it, time someone out or ban them. Click a name for their messages, account age and follow date, and longer timeouts. The shield button has slow, followers-only, subs-only and emotes-only modes, announcements and clear chat.
-- **Activity** shows in chat too. Turn that off in the shield menu.
+- **Activity** (follows, subs, tips, raids) shows in the chat, in order and with its time. The Activity tab shows only that. The activity button at the top of the dock picks what shows, pauses alerts, and can give activity its own dock.
 
 After updating, sign in to Twitch and Kick again so the new mod tools are allowed. YouTube and Kick only let apps remove messages, time out and ban.
 
@@ -285,7 +285,7 @@ In **Settings → Audio routing**, turn off VOD for anything you want live only.
 
 ## Clips and replays
 
-Ctrl+Alt+C saves the last 30 seconds. Ctrl+Alt+X shows viewers the last 10 seconds again, without sound. Change both in **Settings → Clips**.
+F8 saves the last 45 seconds. While Orbyte is open it owns F8, so pick another key in **Settings → Hotkeys** if a game needs it. Ctrl+Alt+X shows viewers the last 10 seconds again, without sound. Change both in **Settings → Clips**.
 
 ## Phone and Stream Deck
 
