@@ -405,7 +405,9 @@ function editCmds(){dopen(`${head('Chat commands',N?'Saved as commands.txt. You 
 function checkCmds(){const t=$('#cmdtext');if(!t)return;const c=parseCmds(t.value),e=$('#cmderr');e.classList.toggle('good',!c.errors.length);e.textContent=c.errors.length?c.errors.slice(0,2).join('. '):`${c.list.length} command${c.list.length===1?'':'s'}, ${c.timers.length} timed, ${c.block.length} blocked`}
 function loadFile(accept,fn){const i=document.createElement('input');i.type='file';i.accept=accept;i.onchange=()=>i.files[0]&&fn(i.files[0]);i.click()}
 const loadCmds=()=>loadFile('.txt,text/plain',f=>f.text().then(t=>{t=t.replace(/^\ufeff/,'').replace(/\r\n/g,'\n');if($('#cmdtext')){$('#cmdtext').value=t;return checkCmds()}const was=S.cmdText;setCmds(t);toast(`${CMD.list.length} commands loaded from ${f.name}`,'Undo',()=>setCmds(was))}));
-let ticks=0;setInterval(()=>{if(!S.live||!S.plug.bot){ticks=0;return}ticks++;CMD.timers.forEach(t=>{if(ticks%(t.min*60)===0){if(N)tx('chat',{op:'say',a:t.text});else msg('B','Chat Bot',t.text)}})},1000);
+/* Timed messages go to each site you're live on and signed in to. "Another site" may be a relay that feeds Twitch, so it counts as Twitch. */
+const timedTo=()=>{const k=on().filter(s=>s.has).map(s=>s.kind);return sayable().filter(p=>k.includes(LONG[p])||p==='T'&&k.includes('custom'))};
+let ticks=0;setInterval(()=>{if(!S.live||!S.plug.bot){ticks=0;return}ticks++;CMD.timers.forEach(t=>{if(ticks%(t.min*60)===0){if(N)sayAll(t.text,timedTo());else msg('B','Chat Bot',t.text)}})},1000);
 
 /* ── Auto scenes and chat bot docks ── */
 DK.switcher=el('d-form scroll');DK.bot=el('d-form scroll');
