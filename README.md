@@ -182,6 +182,12 @@ After updating, sign in to Twitch and Kick again so the new mod tools are allowe
 
 An optional dock with viewers, followers, title and category from Twitch, YouTube and Kick. Open it from the Docks menu.
 
+## After-stream summary
+
+When you end a stream, Orbyte shows its peak viewers, new follows and subs, tips, dropped frames and clips. Open the latest one again from **File → Last stream summary**.
+
+Viewers need a sign-in to Twitch, YouTube or Kick, and are checked about once a minute while you're live. Follows, subs and tips come from the accounts in **Settings → Connections**, and a dash means nothing connected could tell. Tips in different currencies are added up separately.
+
 ## Custom docks
 
 **Docks, Add a custom dock** puts any page beside your stream:
