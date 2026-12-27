@@ -20,6 +20,7 @@ pub mod flv;
 pub mod h264;
 pub mod live;
 pub mod look;
+pub mod marks;
 pub mod media;
 pub mod mixer;
 pub mod mp4;

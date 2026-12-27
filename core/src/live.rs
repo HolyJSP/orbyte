@@ -69,6 +69,13 @@ impl Live {
         };
         self.send(EngineMsg::SetDelay { ms: seconds * 1000, filler: None, how });
     }
+    /// Mark this moment. The answer comes when viewers get to it, which can be an hour later with a long
+    /// delay: its place in the stream's video in milliseconds, or None if it was skipped.
+    pub fn mark(&self) -> oneshot::Receiver<Option<u64>> {
+        let (t, r) = oneshot::channel();
+        self.send(EngineMsg::Mark(t));
+        r
+    }
     /// Stop taking new video. Viewers still get what's left in the delay buffer.
     pub fn end(&self) {
         self.send(EngineMsg::SourceEnd);

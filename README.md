@@ -287,6 +287,17 @@ In **Settings → Audio routing**, turn off VOD for anything you want live only.
 
 F8 saves the last 45 seconds. While Orbyte is open it owns F8, so pick another key in **Settings → Hotkeys** if a game needs it. Ctrl+Alt+X shows viewers the last 10 seconds again, without sound. Change both in **Settings → Clips**.
 
+## Marking moments
+
+Press F7, or **Mark** in Controls, when something good happens while you're live or recording. Orbyte saves the time, so you can find the moment again when you edit.
+
+- **See them:** open **Docks → Marks**. Click one to name it or copy its time, or copy the whole list from the top of the dock.
+- **Saved as text:** each recording gets a `marks.txt` file beside it, and each stream gets one in `Videos\Orbyte`. They have their own times, because a moment sits at a different place in each.
+- **With a delay:** the stream's time is where viewers see the moment, so it's filled in once they get there. If you remove the delay before then, the mark says viewers didn't see it.
+- **On Twitch:** if you're signed in and streaming there, Orbyte also adds a stream marker when viewers reach the moment. Twitch only takes them when **Store past broadcasts** is on. Turn this off in **Settings → Clips**.
+
+If a game needs F7, pick another key in **Settings → Hotkeys**.
+
 ## Phone and Stream Deck
 
 Turn them on in **Settings → Remote**. The phone link works on your own Wi-Fi and isn't encrypted, so don't use it on public Wi-Fi.

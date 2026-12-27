@@ -234,6 +234,12 @@ impl Twitch {
             None => Ok(()),
         }
     }
+    /// A marker where the stream is right now, for the Highlighter and Video Producer. Twitch needs the
+    /// channel to be live and storing past broadcasts.
+    pub async fn marker(&self, note: &str) -> Result<(), String> {
+        let note: String = note.chars().take(140).collect();
+        self.call(reqwest::Method::POST, "/streams/markers", &[], Some(json!({ "user_id": self.tokens.user_id, "description": note }))).await.map(drop)
+    }
     pub async fn delete(&self, message: &str) -> Result<(), String> {
         let id = &self.tokens.user_id;
         self.call(reqwest::Method::DELETE, "/moderation/chat", &[("broadcaster_id", id), ("moderator_id", id), ("message_id", message)], None).await.map(drop)
@@ -310,5 +316,35 @@ impl Twitch {
     pub async fn unban(&self, user: &str) -> Result<(), String> {
         let id = &self.tokens.user_id;
         self.call(reqwest::Method::DELETE, "/moderation/bans", &[("broadcaster_id", id), ("moderator_id", id), ("user_id", user)], None).await.map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn asks_for_a_marker() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tokens = Tokens { scope_version: SCOPE_VERSION, access_token: "a".into(), refresh_token: "r".into(), expires_at: u64::MAX, user_id: "42".into(), login: "me".into() };
+        let mut t = Twitch::new(reqwest::Client::new(), "id".into(), tokens);
+        t.api = format!("http://{}", l.local_addr().unwrap());
+        let site = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let (mut got, mut b) = (String::new(), [0; 4096]);
+            while !got.ends_with('}') {
+                let n = c.read(&mut b).await.unwrap();
+                got.push_str(&String::from_utf8_lossy(&b[..n]));
+            }
+            c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 28\r\nConnection: close\r\n\r\n{\"message\":\"no VOD to mark\"}").await.unwrap();
+            got
+        });
+        let e = t.marker(&"x".repeat(150)).await.unwrap_err();
+        assert!(e.contains("no VOD to mark"), "{e}");
+        let got = site.await.unwrap();
+        assert!(got.starts_with("POST /streams/markers "), "{got}");
+        let body: Value = serde_json::from_str(got.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body, json!({ "user_id": "42", "description": "x".repeat(140) }));
     }
 }
