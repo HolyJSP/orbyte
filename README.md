@@ -57,6 +57,8 @@ every 20m = Enjoying the stream? Hit follow!
 block free skins
 ```
 
+Timed messages (`every`) go to Twitch, YouTube and Kick, on whichever of them you're live and signed in.
+
 ## Stingers
 
 Pick one of the three built in, or load your own WebM or MP4 (first 3 seconds, no sound yet). WebM with transparency looks best. Click the gear beside the transition list.
@@ -72,7 +74,7 @@ Pick one of the three built in, or load your own WebM or MP4 (first 3 seconds, n
 | Kick | Chat, subs, gifts, hosts | Your chat number. Unofficial, so it can break |
 | YouTube | Chat, Super Chats, members | A free API key and a public stream |
 
-You can only reply to Twitch chat from Orbyte. TikTok, X and Facebook don't let apps read chat, but you can open their chat page in its own window (**Docks**).
+You can post in Twitch, YouTube and Kick chat from Orbyte once you're signed in to each. TikTok, X and Facebook don't let apps read chat, but you can open their chat page in its own window (**Docks**).
 
 ## Profiles
 
@@ -184,7 +186,7 @@ An optional dock with viewers, followers, title and category from Twitch, YouTub
 
 ## After-stream summary
 
-When you end a stream, Orbyte shows its peak viewers, new follows and subs, tips, dropped frames and clips. Open the latest one again from **File → Last stream summary**.
+When you end a stream, Orbyte shows its peak viewers, new follows and subs, tips, dropped frames, clips and marks. Open the latest one again from **File → Last stream summary**.
 
 Viewers need a sign-in to Twitch, YouTube or Kick, and are checked about once a minute while you're live. Follows, subs and tips come from the accounts in **Settings → Connections**, and a dash means nothing connected could tell. Tips in different currencies are added up separately.
 
@@ -292,6 +294,17 @@ In **Settings → Audio routing**, turn off VOD for anything you want live only.
 ## Clips and replays
 
 F8 saves the last 45 seconds. While Orbyte is open it owns F8, so pick another key in **Settings → Hotkeys** if a game needs it. Ctrl+Alt+X shows viewers the last 10 seconds again, without sound. Change both in **Settings → Clips**.
+
+## Marking moments
+
+Press F7, or **Mark** in Controls, when something good happens while you're live or recording. Orbyte saves the time, so you can find the moment again when you edit.
+
+- **See them:** open **Docks → Marks**. Click one to name it or copy its time, or copy the whole list from the top of the dock.
+- **Saved as text:** each recording gets a `marks.txt` file beside it, and each stream gets one in `Videos\Orbyte`. They have their own times, because a moment sits at a different place in each.
+- **With a delay:** the stream's time is where viewers see the moment, so it's filled in once they get there. If you remove the delay before then, the mark says viewers didn't see it.
+- **On Twitch:** if you're signed in and streaming there, Orbyte also adds a stream marker when viewers reach the moment. Twitch only takes them when **Store past broadcasts** is on. Turn this off in **Settings → Clips**.
+
+Pick another key, or none, in **Settings → Clips** or **Settings → Hotkeys**.
 
 ## Phone and Stream Deck
 
