@@ -204,7 +204,11 @@ A custom dock can't see or control Orbyte. To make something that can, build a p
 
 ## Post on X
 
-Settings, Plugins, **Post on X**. **Open it for me** is free: X opens with your post written, and you press Post. **Post by itself** needs your own X developer app, and X charges that account for each post, more with a link. It waits 20 seconds after you go live so you can cancel, and posts at most once every 3 hours.
+Settings, Plugins, **Post on X**. **Open it for me** is free: X opens with your post written, and you press Post. The **Open X** button stays until you use it, dismiss it or end the stream. **Post by itself** needs your own X developer app, and X charges that account for each post, more with a link. It waits 20 seconds after you go live so you can cancel, and posts at most once every 3 hours.
+
+To post at any time, live or not, press the Post on X button in Controls (it's there while Post on X is on), or **Post now** in Settings, Connections. This always opens X, so it's free.
+
+**Link to use** picks what {link} becomes: Twitch, YouTube, Kick or a link of your own. Automatic uses the first site you're streaming to. For YouTube, type your channel's @name.
 
 ## Layouts
 
