@@ -1,0 +1,329 @@
+# Orbyte
+
+Streaming and recording studio for Windows, written in Rust. MIT licensed. Support: https://discord.gg/CqbzRCGZBA
+
+**Version 0.17.0 is an early test build.** Record something first, then try a real stream.
+
+## Run it
+
+Needs 64-bit Windows 11, or Windows 10 version 2004 or newer.
+
+1. Unzip the whole folder. Keep everything in it together.
+2. Open `orbyte.exe`. Windows may warn that it doesn't know the app, because it isn't signed. Choose **More info**, then **Run anyway**.
+3. In Orbyte, choose **Help → Test this PC**. A report opens after about a minute.
+
+Recordings go to `Videos\Orbyte`. Settings and the log are in `%APPDATA%\Orbyte`. Stream keys are in Windows Credential Manager.
+
+## What's in the code
+
+| Folder | What it does |
+|---|---|
+| `core/` | Works on any system and has tests: rewind delay and RTMP (from OBS-InstaDelay), Twitch (from obs-mod-bot), YouTube and Kick sign-in, plugin loading, MP4 recording, audio mixer and effects |
+| `app/` | Windows only: window, screen/window/camera capture, drawing (Direct3D 11), H.264, HEVC and AV1 encoding (Media Foundation), sound capture (WASAPI) |
+| `vcam/` | The virtual camera: a small DLL that Discord, Zoom and browsers load |
+| `ui/` | The interface, the plugin helper and samples, and the guides. Open `ui/index.html` through a local web server to run it as a demo |
+
+The interface is a see-through WebView2 page. The engine draws the live picture underneath it.
+
+## Build it
+
+Double-click `build.bat`. It checks for Rust and Microsoft's C++ build tools, offers to install what's missing, and puts the finished app in `dist\Orbyte`.
+
+| Command | Does |
+|---|---|
+| `build.bat` | Builds the app and opens its folder |
+| `build.bat run` | Builds, then starts Orbyte |
+| `build.bat test` | Runs the tests (streaming and recording tests need `ffmpeg`, and are skipped without it) |
+| `build.bat zip` | Builds, then makes `dist\Orbyte-windows.zip` to share |
+| `build.bat installer` | Also makes `dist\Orbyte-setup.exe` |
+| `build.bat release` | Builds everything needed to publish a version (see below) |
+| `build.bat clean` | Deletes everything that was built |
+
+## Streaming to several sites
+
+**Settings → Streaming** holds Twitch, YouTube, Kick, TikTok, X, Facebook and any other site that gives you a server and key. Each one gets its own key, its own switch, and the landscape or vertical picture.
+
+Your PC sends a separate copy to each site, so three sites at 6 Mbps need about 18 Mbps of upload. Sites sharing a picture share its bitrate, so Orbyte suggests what the strictest one takes.
+
+## Chat commands
+
+They live in `%APPDATA%\Orbyte\commands.txt`. Edit it in Orbyte (Chat bot dock) or in Notepad; Orbyte notices when you save.
+
+```
+!discord, !dc = Join us: https://discord.gg/CqbzRCGZBA
+!so [mods] = Go check out {target}!
+!hug [everyone, 10s] = {user} hugs {target}! {count} so far.
+every 20m = Enjoying the stream? Hit follow!
+block free skins
+```
+
+## Stingers
+
+Pick one of the three built in, or load your own WebM or MP4 (first 3 seconds, no sound yet). WebM with transparency looks best. Click the gear beside the transition list.
+
+## Activity and chat
+
+**Settings → Connections** brings follows, subs, bits, raids, tips and chat into Orbyte.
+
+| Connection | Gives you | Needs |
+|---|---|---|
+| Twitch | Chat, follows, subs, gifts, bits, raids, channel points | Sign in (again, if you signed in before 0.4) |
+| StreamElements | Tips, and activity from other sites | Your overlay token or JWT |
+| Kick | Chat, subs, gifts, hosts | Your chat number. Unofficial, so it can break |
+| YouTube | Chat, Super Chats, members | A free API key and a public stream |
+
+You can only reply to Twitch chat from Orbyte. TikTok, X and Facebook don't let apps read chat, but you can open their chat page in its own window (**Docks**).
+
+## Profiles
+
+For people who stream on their own channel and for an org or a tournament. Each profile has its own sign-ins, stream keys, sites, scenes, sounds, chat commands, hotkeys and dock layout. Plugins, recordings and the phone remote are shared.
+
+- **Switch:** use the colored button at the top right, the same button under Start stream, or a hotkey (Settings, Profiles).
+- **Make one:** start from a copy of your scenes, or empty. Sign-ins and stream keys are never copied.
+- **While live:** Orbyte asks first. It can end the stream and switch, or end it and go live on the other profile. You get 5 seconds to cancel before it goes live.
+- **Ask before going live:** turn this on for a profile to see its name and accounts each time, which catches the wrong channel.
+
+Custom docks and page windows keep separate website sign-ins for each profile. Backups are separate too. Deleting a profile removes its keys and sign-ins from Windows Credential Manager.
+
+**End stream** needs two presses within 4 seconds. A quick double press doesn't count.
+
+## Title and game
+
+The card at the top of Controls holds your stream title and game. Press **Save** (or Enter in the title) and Orbyte changes them on the sites you have switched on and signed in to.
+
+- **Same game everywhere:** pick a game once, and Orbyte finds it on your other sites, even when the name differs, such as Counter-Strike on Twitch and Counter-Strike 2 on Kick. If it isn't sure, it asks instead of guessing. Press a site's badge to check or change it.
+- **YouTube** only lets apps set the category, such as Gaming. Set the exact game in YouTube Studio. YouTube shows the first 100 characters of a title.
+- **Saved:** both are remembered in each profile and sent again each time you go live. The star keeps title and game pairs you use often, and lists your recent ones.
+- If a site refuses the change, its badge shows why, and Save stays on so you can try again.
+
+Sites you stream to with only a stream key can't be changed from here.
+
+## Studio mode
+
+Press the studio button above the preview, or pick the Pro or Tournament layout. The left picture is the scene you're getting ready, and the right one is what viewers see. Nothing you change reaches viewers until you press **Show viewers** (or **Cut**, for no transition). There are hotkeys for both in Settings.
+
+Auto scenes, the phone remote, Stream Deck and plugins change what viewers see directly.
+
+## Sounds per scene
+
+Every sound plays in all scenes unless you say otherwise. In **Add audio**, turn on **Only in this scene**, or use the sound's menu and pick its scenes. It fades out when you go somewhere else. You can add the same mic or app to several scenes with different volume and effects, and there's no limit on how many.
+
+**Give each open app its own fader** swaps Desktop sound for one fader per app. Apps you open later need adding.
+
+**Record each sound on its own track** (Settings, Audio routing) puts the full mix on track 1 and each sound that has Rec on after it, for DaVinci Resolve or Premiere. A sound you add during a recording is only in the mix.
+
+## Copying scenes and sources
+
+- The copy button on the Scenes dock duplicates a scene, with its sources and its sounds.
+- **Add a source, Copy from another scene** brings sources over with their place, size, style and settings.
+- **Ctrl+C** and **Ctrl+V** work on a selected source too.
+
+## Times in chat and activity
+
+The clock at the top of the **Chat** and **Activity** docks shows or hides times. Each dock remembers its own choice.
+
+- Point at a time to see the full date and seconds.
+- The three dots on either dock switch to a 24-hour clock. Orbyte starts with the style your PC uses.
+- Activity can show how long ago instead, such as 6 min.
+
+## Installing and updating
+
+`Orbyte-setup.exe` installs Orbyte for you alone, so it doesn't ask for administrator rights. It adds a Start menu shortcut, a desktop one if you want it, and an entry in Windows' Installed apps to remove it. Your scenes and settings stay when you update or uninstall. Until the program is signed with a certificate, Windows may say it doesn't know it.
+
+Orbyte checks for a new version when it opens and every few hours. **Help > Check for updates** checks right away. It shows what's new, and nothing is installed until you say so. Turn the automatic check off in Settings > Backups.
+
+## HTML overlays
+
+**Add a source > Web page or HTML** takes three things:
+
+- **Link:** an overlay from StreamElements, Streamlabs or any other site.
+- **HTML file:** a page from your PC, with its styles, scripts, pictures and videos in the same folder. Save it in your editor and it updates in the scene by itself. Text files beside it, such as a score, can be read too. The page can't read anything outside its folder, so give each overlay its own.
+- **Paste code:** HTML with CSS and scripts. Start from a lower third, a scrolling banner or a countdown.
+
+Leave the background empty to see through it. Pasted code is kept in `%APPDATA%\Orbyte\overlays`, not in backups, so use a file for anything you want on another PC. Only use overlays you trust: they can reach the internet.
+
+## A quick preview
+
+The preview draws the moment a new picture arrives, up to 60 a second, and rests when nothing changes. Settings > Performance shows the delay from your screen to the preview. Windows adds about one screen refresh before and after that, in every program.
+
+While another app is in front, the preview slows down to leave room for your game. Change **Preview while you play** to 60 if you watch it on a second screen.
+
+## Hiding the preview
+
+Press the eye on the **Preview** dock, use **View > Show the preview**, or set a key in Settings > Hotkeys. The other docks take the space. Press **Preview hidden** at the bottom to bring it back to the same spot. Viewers and recordings aren't affected, and Orbyte stops drawing the preview, which saves graphics power while you play. Turning on studio mode shows the preview again.
+
+## Coming from OBS
+
+**File > Import from OBS** finds your scene collections. You pick what comes over, and OBS itself isn't changed.
+
+- **Scenes:** screens, windows, games, cameras, web pages, pictures, video files, text, colors and groups, with position, cropping, turning, flipping, chroma key and color filters.
+- **Sound:** levels, mute, delay, noise removal, gate, compressor, limiter, gain and equalizer. Tracks become the Live, VOD and Rec buttons, and a sound that belongs to some scenes only plays in those.
+- **Hotkeys, video settings, transition, browser docks and stream key.** The key goes straight to Windows Credential Manager and is never shown.
+
+A list shows what needs a look. VST plugins, masks, stingers, push to talk and balance don't come over. OBS doesn't save which screen you used in a way Orbyte can match, so screens start on your main one.
+
+## Badges in chat
+
+Badges show beside names in chat and in the Chat box source. Sign in to Twitch to see your channel's own badge pictures. Kick and YouTube badges show as icons. Turn them off with the three dots on the Chat dock.
+
+## Delay
+
+Type any delay up to an hour, in seconds or minutes. **Start streams with** sets one from the first second, which is best for tournaments: a long delay added while live takes a while to build. The video waits in memory, about 45 MB for each minute at 6 Mbps.
+
+## Chat tools
+
+- **Emotes:** 7TV, BetterTTV, FrankerFaceZ, Twitch and Kick show as pictures, in the Chat dock and the on-stream chat box. Type part of a name and press Tab to finish it.
+- **Mod tools:** point at a message to remove it, time someone out or ban them. Click a name for their messages, account age and follow date, and longer timeouts. The shield button has slow, followers-only, subs-only and emotes-only modes, announcements and clear chat.
+- **Activity** shows in chat too. Turn that off in the shield menu.
+
+After updating, sign in to Twitch and Kick again so the new mod tools are allowed. YouTube and Kick only let apps remove messages, time out and ban.
+
+## Stream info
+
+An optional dock with viewers, followers, title and category from Twitch, YouTube and Kick. Open it from the Docks menu.
+
+## Custom docks
+
+**Docks, Add a custom dock** puts any page beside your stream:
+
+- **Website:** paste a link, or pick Twitch chat, Twitch activity, Kick chat or YouTube Studio. You sign in on the page itself, and stay signed in. Links need https, except pages on your own PC or home network.
+- **HTML code:** paste a small page, with its CSS and scripts.
+- **HTML file:** pick a page from your PC. Styles, scripts and pictures in the same folder work too. Change the file, then press **Reload** in the dock's menu.
+
+Right-click the dock's tab to edit, reload or delete it. These docks move, float and tab like the others. The page hides for a moment while a menu or window is over it.
+
+A custom dock can't see or control Orbyte. To make something that can, build a plugin instead. Pop-up windows open in your normal browser, so on sites that sign in with a pop-up, use the site's own user name and password.
+
+## Post on X
+
+Settings, Plugins, **Post on X**. **Open it for me** is free: X opens with your post written, and you press Post. **Post by itself** needs your own X developer app, and X charges that account for each post, more with a link. It waits 20 seconds after you go live so you can cancel, and posts at most once every 3 hours.
+
+## Layouts
+
+In the Docks menu: Simple, Everyday, Pro and Tournament, or save your own. Tournament offers the **Scoreboard** plugin, with team names, scores and a best-of count.
+
+## Alerts and overlays
+
+Add a source and pick **Alerts**, **Chat box**, **Web page** or **Lottie animation**. Overlay links from StreamElements, Streamlabs and others go in as web pages. Desktop sound already includes their sound; if you don't use Desktop sound, add "Alerts and web pages" in the Audio dock.
+
+## Make plugins and themes
+
+- [Plugin guide](ui/docs/PLUGINS.md): small web pages and scripts that add docks, overlays, chat commands and hotkeys. **Settings, Plugins, Make a plugin** writes a working one to start from.
+- [Theme guide](ui/docs/THEMES.md): ten colours, a corner size and a font. **Settings, Look and size, New theme** lets you make one by eye.
+
+Both guides also open inside Orbyte.
+
+## HEVC and AV1
+
+**Settings, Video, Format** shows the formats your graphics card can make. They look better at the same bitrate, for YouTube and recordings. Twitch, Kick and the other sites get H.264, so when one of them shares a picture, Orbyte uses H.264 for it.
+
+## Virtual camera
+
+The camera button next to Settings sends your landscape scene to other apps as **Orbyte Camera**. The first time, Windows asks for administrator rights, and Orbyte copies `orbyte-camera.dll` to `Program Files\Orbyte`. It works in 64-bit apps. Remove it in **Settings, Video**.
+
+## Video files
+
+Add one like any other source. It starts from the beginning when its scene comes on, and can loop, stop on the last picture, disappear, or go to another scene. Its sound has its own channel, **Video files**. You don't hear it in your own headset.
+
+## YouTube and Kick sign-in
+
+**Settings, Connections** walks you through it. Both sites want an app you register yourself, so you paste a Client ID and secret once. After that Orbyte fills in the stream key, sets the title when you go live, and can post in chat. For YouTube it also makes the stream's page, as **Unlisted** until you choose otherwise.
+
+Reading Kick chat still uses the number from your channel page, because Kick's official connection needs a web server.
+
+## Templates and keyframes
+
+**Settings, Video** has templates from 720p to 4K. Each sets the size, frame rate, bitrate and a 2 second keyframe together, using what your sites take. **936p 60** is the usual pick for Twitch.
+
+Keyframes can be 1, 2 or 4 seconds apart. Keep 2 unless you only stream to YouTube or record. **Video chip effort** decides how hard the graphics card works on each frame, and **B-frames** make motion look cleaner at the same bitrate on cards that support them.
+
+## Keeping usage low
+
+**Settings, Performance** shows what Orbyte itself uses and has a **Lowest usage** preset. By itself, Orbyte:
+
+- stops drawing its window and preview when a game covers it or it's minimized
+- slows the preview down while another app is in front
+- doesn't redraw a scene when nothing in it changed
+- pauses web pages and screen captures that aren't in the scene on screen
+- keeps one copy of the finished video for the stream, clips and recording
+- turns camera and replay video into pictures on the graphics card, when it can
+
+**Test this PC** finds the biggest size your graphics card can make, and turns B-frames on if they work. If a game stutters while you stream, cap its frame rate a little below its top speed first.
+
+## Shape and style
+
+Double-click a source in the preview, or pick it and press the wand in Sources. Any source can have rounded corners, a circle, soft square or hexagon shape, a border, a glow or shadow, opacity, tilt, mirroring, crop, colour changes and a soft edge. Cameras, screens, windows and images can also use a green screen. Scenes inside scenes take the shape, border, glow and opacity. Save a look as a quick style to reuse it.
+
+## Editing in the preview
+
+Click a source to get its frame.
+
+| Do this | To |
+|---|---|
+| Drag it | Move. It lines up with the edges, the middle and other sources. Hold Ctrl to turn that off, or Shift to keep it straight |
+| Drag a corner | Resize. Hold Shift to change the shape |
+| Drag a side | Trim a camera, game, video or picture. Other sources stretch. Hold Shift to stretch instead |
+| Drag the round handle | Tilt. It stops at 45 and 90 degrees. Hold Shift for steps of 15 |
+| Press `[` or `]` | Tilt by 1 degree, or 15 with Shift |
+| Right-click | Fill the picture, fit inside, center, or undo tilt and trim |
+
+The corner-frame button above the preview shows the safe area. On vertical video, app buttons and captions often cover what's outside it. The exact area differs between apps.
+
+## Sound meters
+
+Blue is comfortable, yellow is loud, and red is close to the limit. The thin line marks the loudest moment of the last second or so. If a sound hits the limit, its volume shows **Too loud** for two seconds.
+
+## Names, order and size
+
+Double-click any scene, source or sound to rename it, and drag it to move it. **Ctrl +**, **Ctrl -** and **Ctrl 0** change the size of the whole interface. Double-click a dock's name to fill the window with it, and again to go back.
+
+Chat has its own tabs: one per site, your mentions, and any you add with +.
+
+## Twitch VOD sound
+
+In **Settings → Audio routing**, turn off VOD for anything you want live only. Set it before you go live. During a gradual delay change the VOD is silent for a few seconds.
+
+## Clips and replays
+
+Ctrl+Alt+C saves the last 30 seconds. Ctrl+Alt+X shows viewers the last 10 seconds again, without sound. Change both in **Settings → Clips**.
+
+## Phone and Stream Deck
+
+Turn them on in **Settings → Remote**. The phone link works on your own Wi-Fi and isn't encrypted, so don't use it on public Wi-Fi.
+
+## Publishing a version
+
+Do this once:
+
+1. Make a **public** repository on GitHub, such as `HolyJSP/orbyte`. It can be empty: installed copies only read its releases.
+2. Run `build.bat release` and type the repository's name. This makes `release.cfg` and your release key.
+3. Back up `update-key.txt` somewhere safe and never share it. Without it, installed copies can't update.
+
+For each version, raise the number in `Cargo.toml`, write what's new in `RELEASE-NOTES.txt` and run `build.bat release`. It builds the app, the installer and the signed update. If you have GitHub's `gh` tool it can publish them too. Otherwise it tells you which three files to add to the release.
+
+Copies only update themselves when they were built this way, and only accept updates signed with your key. `build.bat installer` makes just the installer.
+
+## Design rules
+
+Keep these when you add a screen or a plugin panel. They were set with the [Unslop](https://github.com/heydamir/unslop) skill by Damir Sokolovsky (CC BY 4.0).
+
+- **Red is the tally light.** It only marks what viewers are seeing: the live scene, the live picture and the End stream button. Peaking sound and problems are the exceptions.
+- **Blue is for what you do next**: the main button, switches, focus. Anything merely selected gets a small lighter step (`--step`) with a thin rim (`--rim`).
+- Docks are a raised frame (`--panel`) around a darker inside (`--well`).
+- Text is 12, 13, 14, 16 or 18 px, with 11 for tags. Weight is 400, 500 for labels and 600 for names and titles. Nothing heavier.
+- Icons are Lucide, 16 px, and take the color of the words beside them.
+- Spacing goes in steps of 4. Controls are 28 or 32 px high.
+- Live and recording times use `--mono`, as hours, minutes and seconds.
+- Labels, buttons and one-line notes have no full stop.
+
+## Building
+
+Keep the source outside OneDrive, for example in `C:\orbyte`. A build writes thousands of files, and OneDrive will try to upload them all.
+
+## Not done yet
+
+Replay sound, hearing video files in your headset, virtual camera sound, 32-bit camera apps, Twitch Enhanced Broadcasting, and a plugin list you can browse online.
+
+## Other people's work
+
+Lucide icons (ISC), lottie-web (MIT), Inter, Barlow and IBM Plex Mono fonts (OFL 1.1), Fraunhofer FDK AAC (see `FDK-AAC-NOTICE.txt`), RNNoise through nnnoiseless (BSD), and the Rust crates in `Cargo.lock`.

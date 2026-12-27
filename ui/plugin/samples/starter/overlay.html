@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<script src="/sdk.js"></script>
+<style>
+  body { margin: 0; font: 600 40px system-ui, sans-serif; color: #fff }
+  #box { display: inline-block; margin: 20px; padding: 16px 28px; border-radius: 16px; opacity: 0; transition: opacity .25s }
+  #box.on { opacity: 1 }
+</style>
+<div id="box"></div>
+<script>
+  const box = document.getElementById('box');
+  let t, first = true;
+  orbyte.on('message', m => {
+    if (first && !m) return;
+    first = false;
+    box.textContent = `${m.who} waves! (${m.waves})`;
+    box.style.background = orbyte.settings.color;
+    box.classList.add('on');
+    clearTimeout(t);
+    t = setTimeout(() => box.classList.remove('on'), 4000);
+  });
+</script>

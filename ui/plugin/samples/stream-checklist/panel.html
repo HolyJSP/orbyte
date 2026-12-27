@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="/sdk.css">
+<script src="/sdk.js"></script>
+<style>
+  label { display: flex; align-items: center; gap: 10px; min-height: 34px }
+  label:has(:checked) { color: var(--orbyte-muted); text-decoration: line-through }
+</style>
+<div id="list"></div>
+<script type="module">
+  const list = document.getElementById('list');
+  let done = [];
+  function draw() {
+    list.replaceChildren(...orbyte.settings.items.split(',').map(s => s.trim()).filter(Boolean).map(item => {
+      const l = document.createElement('label'), c = document.createElement('input');
+      c.type = 'checkbox';
+      c.checked = done.includes(item);
+      c.onchange = () => { done = c.checked ? [...done, item] : done.filter(d => d !== item); orbyte.storage.set('done', done); };
+      l.append(c, item);
+      return l;
+    }));
+  }
+  orbyte.on('settings', draw);
+  orbyte.on('live', async s => { if (!s.on) { done = []; await orbyte.storage.set('done', done); draw(); } });
+  await orbyte.ready;
+  done = await orbyte.storage.get('done', []);
+  draw();
+</script>

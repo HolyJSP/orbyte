@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<script src="/sdk.js"></script>
+<style>
+  body { margin: 0; color: #fff; font: 700 30px/1 system-ui, sans-serif }
+  main { display: grid; grid-template-columns: 1fr auto auto 1fr; height: 70px; background: #0e1117; overflow: hidden; border-radius: 10px }
+  .n { display: flex; align-items: center; gap: 14px; padding: 0 20px; min-width: 0; border-left: 8px solid var(--l) }
+  .n.r { flex-direction: row-reverse; border: 0; border-right: 8px solid var(--r) }
+  .n span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+  .s { display: grid; place-items: center; min-width: 82px; font-size: 42px; background: #1b212c; font-variant-numeric: tabular-nums }
+  .s + .s { border-left: 2px solid #0e1117 }
+  i { display: inline-flex; gap: 5px } i u { width: 12px; height: 12px; border-radius: 3px; background: #3a4454 } i u.on { background: #fff }
+  p { margin: 8px 0 0; text-align: center; font-size: 20px; text-shadow: 0 1px 4px #000 }
+</style>
+<main hidden><div class="n"><span id="a"></span><i id="am"></i></div><div class="s" id="as"></div><div class="s" id="bs"></div><div class="n r"><span id="b"></span><i id="bm"></i></div></main>
+<p id="event"></p>
+<script>
+  const $ = id => document.getElementById(id);
+  orbyte.on('message', m => {
+    if (!m) return;
+    document.body.style.setProperty('--l', orbyte.settings.left);
+    document.body.style.setProperty('--r', orbyte.settings.right);
+    document.querySelector('main').hidden = false;
+    for (const k of ['a', 'b', 'event']) $(k).textContent = m[k];
+    for (const k of ['as', 'bs']) {
+      const was = $(k).textContent;
+      $(k).textContent = m[k];
+      if (was && was !== String(m[k])) $(k).animate([{ transform: 'translateY(-60%)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: 240, easing: 'ease-out' });
+    }
+    const need = Math.ceil(m.best / 2);
+    for (const k of ['am', 'bm']) $(k).replaceChildren(...Array.from({ length: m.best > 1 ? need : 0 }, (_, i) => Object.assign(document.createElement('u'), { className: i < m[k] ? 'on' : '' })));
+  });
+</script>

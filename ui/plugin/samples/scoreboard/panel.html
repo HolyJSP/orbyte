@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="/sdk.css">
+<script src="/sdk.js"></script>
+<style>
+  .t { display: grid; grid-template-columns: 1fr auto 34px auto; gap: 6px; align-items: center; margin-bottom: 6px }
+  output { font-size: 24px; font-weight: 700; text-align: center; font-variant-numeric: tabular-nums }
+  input { min-width: 0 } .row { flex-wrap: wrap } select { width: auto } button { min-width: 36px }
+</style>
+<div class="t"><input id="a" aria-label="Left team" maxlength="24"><button data-k="as" data-by="-1" aria-label="Left team, one less">−</button><output id="as"></output><button class="primary" data-k="as" data-by="1" aria-label="Left team, one more">+</button></div>
+<div class="t"><input id="b" aria-label="Right team" maxlength="24"><button data-k="bs" data-by="-1" aria-label="Right team, one less">−</button><output id="bs"></output><button class="primary" data-k="bs" data-by="1" aria-label="Right team, one more">+</button></div>
+<div class="row"><button data-do="map">End this map</button><button data-do="swap">Swap sides</button><button data-do="new">New match</button><select id="best" aria-label="Match length"><option value="1">Best of 1</option><option value="3">Best of 3</option><option value="5">Best of 5</option><option value="7">Best of 7</option></select></div>
+<p class="muted" id="maps" style="margin:8px 0 4px"></p>
+<input id="event" placeholder="Line under it, like Grand final" aria-label="Line under the scoreboard" maxlength="60">
+<script type="module">
+  const $ = id => document.getElementById(id);
+  let m = { a: 'Team A', b: 'Team B', as: 0, bs: 0, am: 0, bm: 0, best: 3, event: '' };
+  const draw = () => {
+    for (const k of ['a', 'b', 'event', 'best']) if (document.activeElement !== $(k)) $(k).value = m[k];
+    $('as').textContent = m.as; $('bs').textContent = m.bs;
+    $('maps').textContent = m.best > 1 ? `Maps won: ${m.am} to ${m.bm}` : '';
+  };
+  const save = () => { draw(); return orbyte.storage.set('m', m) };
+  orbyte.on('storage', d => { if (d.m) { m = { ...m, ...d.m }; draw() } });
+  await orbyte.ready;
+  m = { ...m, ...await orbyte.storage.get('m', {}) };
+  draw();
+  document.addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.k) m[b.dataset.k] = Math.max(0, m[b.dataset.k] + Number(b.dataset.by));
+    if (b.dataset.do === 'map') { if (m.as === m.bs) return; m[m.as > m.bs ? 'am' : 'bm']++; m.as = m.bs = 0 }
+    if (b.dataset.do === 'swap') m = { ...m, a: m.b, b: m.a, as: m.bs, bs: m.as, am: m.bm, bm: m.am };
+    if (b.dataset.do === 'new') m = { ...m, as: 0, bs: 0, am: 0, bm: 0 };
+    save();
+  });
+  document.addEventListener('input', e => { m[e.target.id] = e.target.id === 'best' ? Number(e.target.value) : e.target.value; save() });
+</script>

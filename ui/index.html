@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en" data-look="midnight">
+<head>
+<meta charset="utf-8">
+<title>Orbyte</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob: https://cdn.7tv.app https://cdn.betterttv.net https://cdn.frankerfacez.com https://static-cdn.jtvnw.net https://files.kick.com; media-src blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' wss://irc-ws.chat.twitch.tv; font-src 'self'; frame-src http://plug.localhost">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="stylesheet" href="fonts.css">
+<link rel="icon" href="orbyte-logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="app" id="app">
+  <header class="menubar" id="menubar" role="menubar" aria-label="App menu"></header>
+  <main id="root" aria-label="Docks"></main>
+  <footer class="statusbar" id="statusbar" aria-label="Stream status"></footer>
+</div>
+<div id="floats"></div>
+<div id="drop" aria-hidden="true"></div>
+<div id="ghost" aria-hidden="true"></div>
+<div id="menu" role="menu" hidden></div>
+<dialog id="dlg" aria-labelledby="dlgtitle"><div id="dlgbody"></div></dialog>
+<div id="toasts" role="status" aria-live="polite"></div>
+<script src="boot.js"></script>
+<script src="icons.js"></script>
+<script src="art.js"></script>
+<script src="motion.js"></script>
+<script src="docks.js"></script>
+<script src="themes.js"></script>
+<script src="plugins.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

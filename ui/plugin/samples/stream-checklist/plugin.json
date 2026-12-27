@@ -1,0 +1,12 @@
+{
+  "api": 1,
+  "id": "stream-checklist",
+  "name": "Stream checklist",
+  "version": "1.0.0",
+  "author": "Orbyte",
+  "about": "Your own list of things to do before you go live. Clears itself after each stream.",
+  "icon": "check",
+  "panel": "panel.html",
+  "permissions": ["stream"],
+  "settings": [{ "id": "items", "label": "List, separated by commas", "type": "text", "value": "Mic check, Drink, Do not disturb, Post the link" }]
+}

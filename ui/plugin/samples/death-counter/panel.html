@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="/sdk.css">
+<script src="/sdk.js"></script>
+<style>
+  body { display: flex; align-items: center; gap: 10px; flex-wrap: wrap }
+  output { font-size: 34px; font-weight: 700; min-width: 60px; font-variant-numeric: tabular-nums }
+</style>
+<output id="n" aria-label="Deaths">0</output>
+<button class="primary" data-by="1">Died</button>
+<button data-by="-1">Undo</button>
+<button data-by="0">Reset</button>
+<script type="module">
+  const show = d => document.getElementById('n').textContent = d.n || 0;
+  orbyte.on('storage', show);
+  await orbyte.ready;
+  show(await orbyte.storage.all());
+  document.addEventListener('click', async e => {
+    const by = e.target.dataset.by;
+    if (by === undefined) return;
+    const n = await orbyte.storage.get('n', 0);
+    await orbyte.storage.set('n', by === '0' ? 0 : Math.max(0, n + Number(by)));
+  });
+</script>

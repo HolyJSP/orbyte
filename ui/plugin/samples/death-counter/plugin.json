@@ -1,0 +1,22 @@
+{
+  "api": 1,
+  "id": "death-counter",
+  "name": "Death counter",
+  "version": "1.0.0",
+  "author": "Orbyte",
+  "about": "Count deaths with a hotkey, a button or !death, and show the number on stream.",
+  "icon": "game",
+  "main": "main.js",
+  "panel": "panel.html",
+  "overlay": { "page": "overlay.html", "w": 420, "h": 130 },
+  "permissions": ["chat.read"],
+  "settings": [
+    { "id": "label", "label": "Word before the number", "type": "text", "value": "Deaths" },
+    { "id": "color", "label": "Background", "type": "color", "value": "#0e1013" },
+    { "id": "mods", "label": "Mods can type !death", "type": "switch", "value": true }
+  ],
+  "actions": [
+    { "id": "add", "label": "Add a death" },
+    { "id": "undo", "label": "Take one away" }
+  ]
+}

@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="/sdk.css">
+<script src="/sdk.js"></script>
+<h2>Waves</h2>
+<p id="count" aria-live="polite">0</p>
+<button class="primary" id="wave">Wave</button>
+<script type="module">
+  const show = d => document.getElementById('count').textContent = d.waves || 0;
+  orbyte.on('storage', show);
+  await orbyte.ready;
+  show(await orbyte.storage.all());
+  document.getElementById('wave').onclick = async () => {
+    const waves = await orbyte.storage.get('waves', 0) + 1;
+    await orbyte.storage.set('waves', waves);
+    await orbyte.overlay.send({ who: 'The streamer', waves });
+  };
+</script>

@@ -1,0 +1,15 @@
+{
+  "api": 1,
+  "id": "auto-shoutout",
+  "name": "Auto shout-out",
+  "version": "1.0.0",
+  "author": "Orbyte",
+  "about": "Thanks raiders in chat with a link to their channel.",
+  "icon": "raid",
+  "main": "main.js",
+  "permissions": ["activity", "chat.send"],
+  "settings": [
+    { "id": "text", "label": "Message", "type": "text", "value": "Thanks {name} for the raid with {viewers} viewers! Follow them at https://twitch.tv/{name}" },
+    { "id": "least", "label": "Only for at least this many viewers", "type": "number", "value": 2, "min": 1, "max": 1000 }
+  ]
+}

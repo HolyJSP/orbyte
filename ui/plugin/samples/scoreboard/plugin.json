@@ -1,0 +1,22 @@
+{
+  "api": 1,
+  "id": "scoreboard",
+  "name": "Scoreboard",
+  "version": "1.0.0",
+  "author": "Orbyte",
+  "about": "Two teams, scores and a best-of count for matches and tournaments.",
+  "icon": "trophy",
+  "main": "main.js",
+  "panel": "panel.html",
+  "overlay": { "page": "overlay.html", "w": 900, "h": 120 },
+  "permissions": [],
+  "settings": [
+    { "id": "left", "label": "Left team's colour", "type": "color", "value": "#2f7bff" },
+    { "id": "right", "label": "Right team's colour", "type": "color", "value": "#e8a531" }
+  ],
+  "actions": [
+    { "id": "a", "label": "Point for the left team" },
+    { "id": "b", "label": "Point for the right team" },
+    { "id": "swap", "label": "Swap sides" }
+  ]
+}

@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<script src="/sdk.js"></script>
+<style>
+  body { margin: 0; font: 700 48px system-ui, sans-serif; color: #fff }
+  div { display: inline-flex; gap: 18px; margin: 10px; padding: 14px 28px; border-radius: 16px }
+  b { font-variant-numeric: tabular-nums }
+</style>
+<div hidden id="box"><span id="label"></span><b id="n"></b></div>
+<script>
+  const $ = id => document.getElementById(id);
+  orbyte.on('message', m => {
+    if (!m) return;
+    $('box').hidden = false;
+    $('box').style.background = orbyte.settings.color;
+    $('label').textContent = orbyte.settings.label;
+    const changed = $('n').textContent && $('n').textContent !== String(m.n);
+    $('n').textContent = m.n;
+    if (changed) $('n').animate([{ transform: 'scale(1.35)' }, { transform: 'none' }], { duration: 260, easing: 'ease-out' });
+  });
+</script>

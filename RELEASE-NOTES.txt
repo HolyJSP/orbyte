@@ -1,0 +1,4 @@
+Use HTML as an overlay: pick a file, paste code or start from an example. Files update on stream when you save them.
+Orbyte checks for new versions when it opens, and from Help > Check for updates.
+There's an installer now, with shortcuts and a clean uninstall.
+The preview shows new pictures right away and does less work when nothing moves.

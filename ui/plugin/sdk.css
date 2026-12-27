@@ -1,0 +1,10 @@
+/* Optional: makes a panel match the theme the streamer picked. */
+:root{color:var(--orbyte-text,#f4f6fa);font:14px/1.45 var(--orbyte-font,system-ui),sans-serif}
+*{box-sizing:border-box}body{margin:0;padding:10px;background:transparent}
+h1,h2,h3{font-size:15px;font-weight:600;margin:0 0 8px}p{margin:0 0 8px}small,.muted{color:var(--orbyte-muted,#a3acbd);font-size:12px}
+button{font:inherit;font-weight:600;line-height:1;color:var(--orbyte-text);background:var(--orbyte-field);border:1px solid var(--orbyte-line);border-radius:var(--orbyte-radius,8px);min-height:34px;padding:0 12px;cursor:pointer}
+button:hover{background:var(--orbyte-hover)}button.primary{background:var(--orbyte-button);color:var(--orbyte-on-button);border-color:transparent}button:active{transform:scale(.97)}
+input,select,textarea{font:inherit;color:inherit;background:var(--orbyte-field);border:1px solid var(--orbyte-line);border-radius:var(--orbyte-radius,8px);min-height:34px;padding:6px 10px;width:100%}input[type=checkbox]{width:18px;min-height:18px;accent-color:var(--orbyte-accent)}
+:focus-visible{outline:2px solid var(--orbyte-accent);outline-offset:2px}
+.row{display:flex;align-items:center;gap:8px}.row>.grow{flex:1;min-width:0}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}

@@ -1,0 +1,19 @@
+{
+  "api": 1,
+  "id": "starter",
+  "name": "Starter",
+  "version": "1.0.0",
+  "author": "",
+  "about": "What does it do? One sentence.",
+  "icon": "spark",
+  "main": "main.js",
+  "panel": "panel.html",
+  "overlay": { "page": "overlay.html", "w": 600, "h": 140 },
+  "permissions": ["chat.read", "chat.send"],
+  "hosts": [],
+  "settings": [
+    { "id": "reply", "label": "What !hello answers", "type": "text", "value": "Hi {user}!" },
+    { "id": "color", "label": "Overlay colour", "type": "color", "value": "#2f7bff" }
+  ],
+  "actions": [{ "id": "wave", "label": "Wave on stream" }]
+}
