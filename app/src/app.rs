@@ -10,6 +10,7 @@ use orbyte_core::games::{self, Game};
 use orbyte_core::profiles::Profiles;
 use orbyte_core::adapt::Adapt;
 use orbyte_core::feeds::{self, Out};
+use orbyte_core::marks::{Marks, Spot};
 use orbyte_core::remote::{self, Remote};
 use orbyte_core::twitch::{self, Twitch};
 use orbyte_core::sites::{self, Kick, Login, YouTube};
@@ -301,6 +302,9 @@ struct App {
     /// When the stream and the recording began, for a page that comes back.
     began: [Option<Instant>; 2],
     paused: bool,
+    marks: Arc<Mutex<Marks>>,
+    /// This stream's list of marks, whether it goes to Twitch, and whether Twitch has refused a marker.
+    stream: (PathBuf, bool, Arc<AtomicBool>),
     /// What viewers see in studio mode.
     air: Value,
     back: Value,
@@ -373,6 +377,8 @@ pub fn run() {
         falls: vec![],
         began: [None; 2],
         paused: false,
+        marks: Default::default(),
+        stream: Default::default(),
         air: Value::Null,
         back: Value::Null,
         profiles,
@@ -682,7 +688,7 @@ impl App {
         self.crashed = Value::Null;
         let ms = |t: Option<Instant>| t.map(|t| t.elapsed().as_millis() as u64);
         let on = self.studio.as_ref().map_or((false, false), |s| (s.is_live(), s.is_recording()));
-        self.back = json!({ "live": ms(self.began[0]).filter(|_| on.0), "rec": ms(self.began[1]).filter(|_| on.1), "paused": self.paused, "air": self.air });
+        self.back = json!({ "live": ms(self.began[0]).filter(|_| on.0), "rec": ms(self.began[1]).filter(|_| on.1), "paused": self.paused, "air": self.air, "marks": self.marks.lock().unwrap().now().collect::<Vec<_>>() });
         self.set_boot(false);
         self.back = Value::Null;
     }
@@ -1181,6 +1187,7 @@ impl App {
             }),
             "stream" if on => {
                 let sites: Vec<String> = serde_json::from_value(v["sites"].clone()).unwrap_or_default();
+                let (was, busy) = (studio.is_live(), studio.is_live() || studio.is_recording());
                 if let Err(e) = studio.go_live(self.accounts.destinations(&sites, studio.state().splits_vod())) {
                     self.send(json!({ "t": "live", "on": false }));
                     return Err(e);
@@ -1189,6 +1196,13 @@ impl App {
                     studio.delay(d.min(3600), "Still"); // nothing has gone out yet, so it simply starts late
                 }
                 self.live.store(true, Relaxed);
+                if !was {
+                    self.stream = (videos().join(format!("{} stream marks.txt", stamp())), sites.iter().any(|s| s == "twitch"), Default::default());
+                }
+                if !busy {
+                    self.marks.lock().unwrap().start_over();
+                    self.send(json!({ "t": "marks", "l": [] }));
+                }
                 self.send(json!({ "t": "live", "on": true }));
                 self.note("live", json!(true));
                 // YouTube only shows a stream that has a page, so make one (or rename the one that's waiting).
@@ -1211,7 +1225,12 @@ impl App {
                 self.send(json!({ "t": "live", "on": false }));
             }
             "record" if on => {
+                let busy = studio.is_live() || studio.is_recording();
                 let r = if studio.is_recording() { Ok(()) } else { studio.record(videos().join(format!("{}.mp4", stamp()))) };
+                if r.is_ok() && !busy {
+                    self.marks.lock().unwrap().start_over();
+                    self.send(json!({ "t": "marks", "l": [] }));
+                }
                 self.send(json!({ "t": "rec", "on": r.is_ok() }));
                 self.note("rec", json!(r.is_ok()));
                 r?;
@@ -1244,6 +1263,57 @@ impl App {
                     }
                     Ok(Some(json!({ "t": "clip", "play": play, "path": first })))
                 });
+            }
+            "mark" => {
+                let (rec, live) = studio.mark();
+                if rec.is_none() && live.is_none() {
+                    return Err("Start streaming or recording first".into());
+                }
+                let (id, saved, v2) = {
+                    let mut m = self.marks.lock().unwrap();
+                    let id = m.add(rec.as_ref().map(|r| (r.0.as_path(), r.1)), live.is_some().then_some(self.stream.0.as_path()));
+                    (id, m.save(id), json!({ "t": "marks", "l": m.now().collect::<Vec<_>>(), "new": id }))
+                };
+                self.send(v2);
+                if let Some(at) = live {
+                    let (marks, tw, p, log) = (self.marks.clone(), self.twitch.clone(), self.proxy.clone(), self.log.clone());
+                    let (twitch, told) = (self.stream.1 && v["twitch"] == true, self.stream.2.clone());
+                    self.job(async move {
+                        // Comes once the delay has passed. Nothing comes if Orbyte closes first.
+                        let Ok(at) = at.await else { return Ok(None) };
+                        let (saved, name, v) = {
+                            let mut m = marks.lock().unwrap();
+                            m.place(id, at.map_or(Spot::Skipped, Spot::At));
+                            (m.save(id), m.get(id).map(|m| m.name.clone()).unwrap_or_default(), json!({ "t": "marks", "l": m.now().collect::<Vec<_>>() }))
+                        };
+                        let _ = p.send_event(Ev::Emit(v));
+                        saved.map_err(|e| format!("Couldn't save the marks: {e}"))?;
+                        if at.is_none() || !twitch {
+                            return Ok(None);
+                        }
+                        // Twitch puts a marker where its stream is now, which is this moment for viewers.
+                        let mut t = tw.lock().await;
+                        let Some(t) = t.as_mut() else { return Ok(None) };
+                        let r = match ready(t).await {
+                            Ok(()) => t.marker(&name).await,
+                            e => e,
+                        };
+                        let Err(e) = r else { return Ok(None) };
+                        log(format!("Twitch marker: {e}"));
+                        // Once is enough: it's usually a channel that doesn't keep its past streams.
+                        if told.swap(true, Relaxed) { Ok(None) } else { Err(format!("Your mark is saved, but Twitch didn't add its marker. {e}")) }
+                    });
+                }
+                saved.map_err(|e| format!("Couldn't save the marks: {e}"))?;
+            }
+            "mark_name" => {
+                let id = v["id"].as_u64().unwrap_or(0);
+                let mut m = self.marks.lock().unwrap();
+                m.rename(id, &text("name"));
+                let (saved, l) = (m.save(id), json!({ "t": "marks", "l": m.now().collect::<Vec<_>>() }));
+                drop(m);
+                self.send(l);
+                saved.map_err(|e| format!("Couldn't save the marks: {e}"))?;
             }
             "stop_replay" => {
                 let _ = studio.video.send(VideoMsg::Replay(None));

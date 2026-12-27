@@ -519,3 +519,50 @@ fn records_separate_sounds() {
         assert!(d.status.success() && d.stderr.is_empty(), "{k}: {}", String::from_utf8_lossy(&d.stderr));
     }
 }
+
+/// Marks answer when viewers get to them, with the time in the stream's own video.
+#[tokio::test(flavor = "multi_thread")]
+async fn marks_follow_the_delay() {
+    let live = Live::start(&tokio::runtime::Handle::current(), vec![], std::sync::Arc::new(|m| println!("{m}")));
+    let live = std::sync::Arc::new(live);
+    let (l, t0) = (live.clone(), Instant::now());
+    let feed = tokio::spawn(async move {
+        for i in 0..330u64 {
+            let ts = i * 1000 / 30;
+            tokio::time::sleep_until((t0 + Duration::from_millis(ts)).into()).await;
+            let key = i % 15 == 0;
+            let d = if key { key_frame() } else { flv::video_frame(Codec::H264, &[0, 0, 0, 2, 0x41, 1], false, 0) };
+            l.packet(Kind::Video, ts as u32, d);
+        }
+    });
+    let till = |ms: u64| tokio::time::sleep_until((t0 + Duration::from_millis(ms)).into());
+    let near = |a: u64, b: u64| assert!(a.abs_diff(b) < 350, "{a} should be about {b}");
+    let waited = || t0.elapsed().as_millis() as u64;
+
+    till(1000).await;
+    near(live.mark().await.unwrap().unwrap(), 1000);
+    near(waited(), 1000);
+
+    // Four seconds behind: viewers see it that much later, and so does the video they're watching.
+    till(4600).await;
+    live.set_delay(4, "Rewind");
+    till(5000).await;
+    let at = live.mark().await.unwrap().unwrap();
+    near(waited(), 9000);
+    near(at, 9000);
+
+    // Removing the delay jumps over what was still waiting.
+    till(9200).await;
+    let gone = live.mark();
+    till(9800).await;
+    live.set_delay(0, "Rewind");
+    assert_eq!(gone.await.unwrap(), None);
+    till(10_500).await;
+    near(live.mark().await.unwrap().unwrap(), 10_500);
+
+    // Marked right as the stream ends.
+    feed.await.unwrap();
+    live.end();
+    let end = live.mark();
+    assert!(tokio::time::timeout(Duration::from_secs(3), end).await.unwrap().is_ok());
+}
