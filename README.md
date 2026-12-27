@@ -204,6 +204,16 @@ Settings, Plugins, **Post on X**. **Open it for me** is free: X opens with your 
 
 In the Docks menu: Simple, Everyday, Pro and Tournament, or save your own. Tournament offers the **Scoreboard** plugin, with team names, scores and a best-of count.
 
+## Goals, polls and giveaways
+
+Three plugins that come with Orbyte. Add them in **Settings, Plugins**. Each has its own dock, and an overlay: press **Add overlay to this scene** in the plugin list.
+
+- **Goals:** up to four at once, for follows, subs and members, bits, tips, or anything you count yourself. Set where each one starts, since Orbyte only counts what happens while it's open. Renewed subs don't count. Tips count in the currency you choose, and the dock lists any it skipped.
+- **Polls:** viewers type a number in Twitch, YouTube or Kick chat, and all sites count together. Each account has one vote, and can change it until the poll ends. Mods can type `!poll Question | First | Second` and `!endpoll`. These are Orbyte's own polls, so they don't need Twitch Affiliate and don't show in Twitch's poll box.
+- **Giveaways:** viewers type a word such as `!enter`. Each account goes in once, but someone with accounts on two sites can enter on both. Orbyte draws at random and shows you when the winner answers in chat. Check the rules for giveaways where you live, and on the sites you stream to.
+
+With **Delay** on, polls and timed giveaways stay open longer by the same amount, so viewers who are behind get the full time.
+
 ## Alerts and overlays
 
 Add a source and pick **Alerts**, **Chat box**, **Web page** or **Lottie animation**. Overlay links from StreamElements, Streamlabs and others go in as web pages. Desktop sound already includes their sound; if you don't use Desktop sound, add "Alerts and web pages" in the Audio dock.

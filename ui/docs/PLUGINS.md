@@ -19,7 +19,7 @@ A plugin can have up to three parts. Use any mix of them:
 
 Your plugins live in `%APPDATA%\Orbyte\plugins`, one folder each. The folder's name has to match the `id` in `plugin.json`.
 
-Four finished plugins come with Orbyte, and are good to copy from: **Death counter** uses every part, **Auto shout-out** is a script of ten lines, **Stream checklist** is a single panel, and **Scoreboard** shares data between a panel and an overlay. Add them in **Settings, Plugins**, then press **Folder**.
+Seven finished plugins come with Orbyte. These four are good to copy from: **Death counter** uses every part, **Auto shout-out** is a script of ten lines, **Stream checklist** is a single panel, and **Scoreboard** shares data between a panel and an overlay. **Goals**, **Polls** and **Giveaways** are bigger examples that follow chat and activity. Add them in **Settings, Plugins**, then press **Folder**.
 
 ## plugin.json
 
@@ -101,8 +101,8 @@ try {
 | `audio.list()` | `audio` | Sounds: `id`, `name`, `volume` (0 to 100), `muted`, `mic` |
 | `audio.mute(idOrName, on)` | `audio` | Mute or unmute |
 | `audio.volume(idOrName, percent)` | `audio` | Move the fader |
-| `chat.say(text, site?)` | `chat.send` | Post as the streamer. `site` is `twitch` (the usual), `youtube` or `kick` |
-| `stream.info()` | `stream` | `live`, `recording`, `liveFor` in seconds, `title`, `sites`, `dropped` |
+| `chat.say(text, site?)` | `chat.send` | Post as the streamer. `site` is `twitch` (the usual), `youtube`, `kick`, or `live` for every site you're live on and signed in to. YouTube cuts messages at 200 characters |
+| `stream.info()` | `stream` | `live`, `recording`, `liveFor` in seconds, `title`, `sites`, `dropped`, and `delay`: how many seconds viewers are behind |
 | `clips.save()` | `clips` | Save a clip |
 | `clips.replay()` | `clips` | Show viewers a replay |
 | `overlay.send(message)` | None | Send anything to your own overlay |
@@ -123,7 +123,7 @@ stop(); // when you no longer care
 
 | Event | Permission | You get |
 |---|---|---|
-| `chat` | `chat.read` | `site`, `who`, `text`, and `rank`: 0 everyone, 1 subs, 2 VIPs, 3 mods and the streamer |
+| `chat` | `chat.read` | `site`, `who`, `uid` (the site's own number for them, since names can repeat on YouTube), `text`, and `rank`: 0 everyone, 1 subs, 2 VIPs, 3 mods and the streamer |
 | `activity` | `activity` | `site`, `kind`, `who`, `line` (ready to show), and sometimes `text`, `n`, `money` |
 | `scene` | `scenes` | The scene that just came on |
 | `live` | `stream` | `on` |
@@ -250,7 +250,8 @@ Never put a secret key in a plugin you share. Anyone can open the folder and rea
 - 10 chat messages every 30 seconds.
 - 500 KB of storage, and 100 KB for each overlay message.
 - 50 MB for the whole folder.
-- `localStorage`, cookies, pop-ups and forms that go to another page don't work. Use `orbyte.storage`.
+- `localStorage`, cookies and pop-ups don't work. Use `orbyte.storage`.
+- Forms can't be submitted, so `onsubmit` never runs. Use a button's `onclick`.
 
 ## Find out what went wrong
 
