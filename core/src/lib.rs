@@ -8,6 +8,7 @@ pub mod amf0;
 pub mod camera;
 pub mod codec;
 pub mod config;
+pub mod cover;
 pub mod dsp;
 pub mod emotes;
 pub mod games;
