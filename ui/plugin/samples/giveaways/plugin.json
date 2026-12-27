@@ -1,0 +1,23 @@
+{
+  "api": 1,
+  "id": "giveaways",
+  "name": "Giveaways",
+  "version": "1.0.0",
+  "author": "Orbyte",
+  "about": "Viewers enter by typing a word in chat, and Orbyte draws a winner at random.",
+  "icon": "gift",
+  "main": "main.js",
+  "panel": "panel.html",
+  "overlay": { "page": "overlay.html", "w": 640, "h": 260 },
+  "permissions": ["chat.read", "chat.send", "stream"],
+  "settings": [
+    { "id": "say", "label": "Post the giveaway and its winner in chat", "type": "switch", "value": true, "note": "On every site you're live on and signed in to" },
+    { "id": "luck", "label": "Chances for subs, VIPs and mods", "type": "number", "value": 1, "min": 1, "max": 10, "note": "1 gives everyone the same chance. Extra chances for paying viewers can break giveaway rules in some places" },
+    { "id": "keep", "label": "Seconds the winner stays on stream", "type": "number", "value": 20, "min": 5, "max": 600 },
+    { "id": "color", "label": "Colour", "type": "color", "value": "#2f7bff" }
+  ],
+  "actions": [
+    { "id": "close", "label": "Close entries" },
+    { "id": "draw", "label": "Draw a winner" }
+  ]
+}

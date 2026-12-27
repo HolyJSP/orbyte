@@ -1,0 +1,19 @@
+{
+  "api": 1,
+  "id": "goals",
+  "name": "Goals",
+  "version": "1.0.0",
+  "author": "Orbyte",
+  "about": "Progress bars for follows, subs, bits, tips or anything you count yourself.",
+  "icon": "star",
+  "main": "main.js",
+  "panel": "panel.html",
+  "overlay": { "page": "overlay.html", "w": 560, "h": 360 },
+  "permissions": ["activity", "chat.send"],
+  "settings": [
+    { "id": "currency", "label": "Count tips in", "type": "choice", "value": "USD", "options": ["USD", "EUR", "GBP", "CAD", "AUD", "NZD", "BRL", "MXN", "JPY", "INR", "SEK", "NOK", "DKK", "PLN", "CHF"], "note": "Tips in other currencies are listed in the dock, so you can add them yourself" },
+    { "id": "say", "label": "Say in chat when a goal is reached", "type": "switch", "value": true },
+    { "id": "color", "label": "Bar colour", "type": "color", "value": "#2f7bff" }
+  ],
+  "actions": [{ "id": "add", "label": "Add 1 to your own counts" }]
+}
