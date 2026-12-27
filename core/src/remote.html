@@ -1,0 +1,30 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Orbyte remote</title><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#08090B">
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}body{margin:0;background:#08090B;color:#F4F6FA;font:16px/1.4 system-ui,sans-serif;padding:16px 16px calc(16px + env(safe-area-inset-bottom));max-width:620px;margin:auto}
+header{display:flex;justify-content:space-between;align-items:center;min-height:40px;margin-bottom:12px;font-weight:600}h1{font-size:19px;margin:0}#st{color:#A3ACBD}#st.on{color:#FF8097}
+h2{font-size:15px;color:#A3ACBD;font-weight:600;margin:20px 0 8px}
+.g{display:grid;grid-template-columns:1fr 1fr;gap:10px}button{font:600 17px system-ui,sans-serif;color:inherit;background:#15181D;border:1px solid #3A404C;border-radius:12px;min-height:64px;padding:8px 12px;transition:transform 120ms ease-out;touch-action:manipulation;user-select:none;-webkit-user-select:none;position:relative;overflow:hidden}
+button:active{transform:scale(.97)}button[aria-pressed=true]{background:#1D5FD6;border-color:#2F7BFF}button.hot{background:#D22B4B;border-color:#D22B4B}button:disabled{opacity:.45}
+.sc{text-align:left;display:flex;align-items:center;gap:10px}.sc i{width:14px;height:14px;border-radius:4px;background:var(--c);flex:none}
+#live::after{content:"";position:absolute;inset:0;background:rgba(0,0,0,.45);clip-path:inset(0 100% 0 0)}#live.hold::after{clip-path:inset(0);transition:clip-path 900ms linear}#live span{position:relative;z-index:1}
+#msg{min-height:22px;color:#F5A524;margin-top:14px}:focus-visible{outline:2px solid #8AB8FF;outline-offset:2px}@media(prefers-reduced-motion:reduce){button{transition:none}}
+</style></head><body><header><h1>Orbyte</h1><span id="st" role="status">Connecting</span></header>
+<div class="g"><button id="live"><span>Start stream</span></button><button id="record">Start recording</button></div>
+<h2>Scenes</h2><div class="g" id="scenes"></div>
+<h2>Quick buttons</h2><div class="g"><button data-a="mute" id="mute">Mute mic</button><button data-a="clip">Save clip</button><button data-a="replay">Show replay</button><button data-a="delay" id="delay">30 s delay</button></div><p id="msg" role="status"></p>
+<script>
+const $=s=>document.querySelector(s),k=new URLSearchParams(location.search).get('k')||'';let S={},t0=0;
+const go=a=>fetch('/do/'+a+'?k='+encodeURIComponent(k),{method:'POST'}).then(()=>setTimeout(load,150),off);
+const off=()=>{$('#st').textContent='Not connected';$('#st').className='';$('#msg').textContent="Can't reach Orbyte. Check that it's open and your phone is on the same Wi-Fi."};
+const set=(e,t)=>{if(e.textContent!==t)e.textContent=t};
+function draw(){const q=Math.max(0,Math.floor((Date.now()-t0)/1000)),p=n=>String(n).padStart(2,'0');set($('#st'),S.live?'Live '+(q>=3600?Math.floor(q/3600)+':':'')+p(Math.floor(q/60)%60)+':'+p(q%60):S.rec?'Recording':'Offline');$('#st').className=S.live||S.rec?'on':'';
+ set($('#live span'),S.busy?'Connecting':S.live?'Hold to end stream':'Start stream');$('#live').className=S.live?'hot':'';$('#live').disabled=!!S.busy;set($('#record'),S.rec?'Stop recording':'Start recording');$('#record').className=S.rec?'hot':'';
+ set($('#mute'),S.muted?'Unmute mic':'Mute mic');$('#mute').setAttribute('aria-pressed',!!S.muted);set($('#delay'),S.delay?'Back to live':'30 s delay');$('#delay').dataset.a=S.delay?'live':'delay';$('#delay').disabled=!S.live;$('#delay').setAttribute('aria-pressed',!!S.delay);
+ const h=JSON.stringify([S.scenes,S.scene]);if($('#scenes').dataset.h!==h){$('#scenes').dataset.h=h;$('#scenes').replaceChildren(...(S.scenes||[]).map(s=>{const b=document.createElement('button'),i=document.createElement('i');b.className='sc';b.dataset.a='scene:'+s.id;b.setAttribute('aria-pressed',s.id===S.scene);i.style.setProperty('--c',s.c);b.append(i,s.name);return b}))}}
+const load=()=>fetch('/state?k='+encodeURIComponent(k)).then(r=>r.ok?r.json():Promise.reject()).then(s=>{S=s;t0=Date.now()-(s.liveFor||0);$('#msg').textContent='';draw()}).catch(off);
+document.addEventListener('click',e=>{const b=e.target.closest('[data-a]');if(b)go(b.dataset.a)});$('#record').onclick=()=>go('record');
+let h=0,held=false;const L=$('#live'),up=()=>{clearTimeout(h);h=0;L.classList.remove('hold')};
+L.addEventListener('pointerdown',()=>{held=false;if(!S.live)return;L.classList.add('hold');h=setTimeout(()=>{up();held=true;go('end')},900)});['pointerup','pointerleave','pointercancel'].forEach(x=>L.addEventListener(x,up));L.addEventListener('contextmenu',e=>e.preventDefault());
+L.addEventListener('click',()=>{if(!held&&!S.live)go('start')});L.addEventListener('keydown',e=>{if(S.live&&(e.key==='Enter'||e.key===' ')){e.preventDefault();if(!e.repeat&&!h){L.classList.add('hold');h=setTimeout(()=>{up();go('end')},900)}}});L.addEventListener('keyup',up);
+load();setInterval(()=>{if(!document.hidden)load()},1500);setInterval(()=>{if(S.live)draw()},1000);
+</script></body></html>
