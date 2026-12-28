@@ -569,7 +569,7 @@ body.studioOn .key .onair{display:block;background:var(--step);color:var(--text)
 /* notes read in one line with their mark */
 #dlg .rule,#dlg .mini.rule{display:flex!important;flex-direction:row;align-items:flex-start;gap:8px;padding:12px;margin:8px 0 12px!important}#dlg .rule>span{flex:1}#dlg .rule svg{margin-top:1px}
 .tpls [aria-pressed=true]{border-color:var(--acc);background:var(--step)}
-.toast,.toast button{border-radius:8px}.toast button{font-weight:600}.modes button{border-radius:6px}
+.toast,.toast button{border-radius:8px}.toast button{font-weight:600}#dlg #xwarn[hidden]{display:none!important}.toast .tx{display:grid;place-items:center;width:24px;margin:0 -6px 0 -4px}.modes button{border-radius:6px}
 /* same quick answer everywhere */
 .btn:active,.key:active,.seg button:active,.act:active,.ic:active{transform:scale(.98)}
 .flat .sw::before{inset:-12px}.flat .btn{min-height:40px}.flat .set nav button{min-height:44px}
