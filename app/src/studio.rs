@@ -11,7 +11,7 @@ use orbyte_core::codec::Codec;
 use orbyte_core::config::Destination;
 use orbyte_core::live::{Live, REWIND_MS};
 use orbyte_core::mixer::{Mixer, PRIME};
-use orbyte_core::state::{Output, State, Video, is_page};
+use orbyte_core::state::{Output, Plan, State, Video, is_page};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -389,6 +389,7 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
     let mut cam: Option<crate::camera::Camera> = None;
     let mut last_cam = 0;
     let mut on_pages: Vec<String> = vec![];
+    let mut plan = Plan::default();
     let mut checked = Instant::now();
     fast_thread("Capture");
 
@@ -420,9 +421,12 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
         }
         let st = sh.state.read().unwrap().clone();
         let now = sh.us();
-        if !Arc::ptr_eq(&st, &known) {
+        let news = !Arc::ptr_eq(&st, &known);
+        if news {
             sync_sources(&mut src, &st, sh, &g);
-            g.changed();
+            if !st.same_but_sound(&known) {
+                g.changed();
+            }
             crate::capture::FPS.store((0..2).filter(|i| output(&st, *i).on).map(|i| output(&st, i).fps()).max().unwrap_or(60), Relaxed);
             if st.scene != scene {
                 let old = std::mem::take(&mut scene);
@@ -439,19 +443,16 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
         }
 
         // Newest picture from everything on screen.
-        let shows: Vec<String> = std::iter::once(&scene).chain(change.as_ref().map(|c| &c.old)).chain(st.studio.on.then_some(&st.studio.scene)).cloned().collect();
-        let mut visible = HashSet::new();
-        for v in [false, true] {
-            for s in &shows {
-                visible.extend(st.quads(s, v).into_iter().filter(|q| !q.target.is_empty()).map(|q| q.target));
-            }
+        let shows: Vec<&str> = std::iter::once(&scene).chain(change.as_ref().map(|c| &c.old)).chain(st.studio.on.then_some(&st.studio.scene)).map(|s| s.as_str()).collect();
+        if news || !plan.is_for(&shows) {
+            plan = Plan::new(&st, &shows);
         }
         // While streaming, a round for the preview may have looked a moment ago. Don't copy it all twice.
         let look = !on_time || now - looked > 5_000 || enc.iter().all(|e| e.is_none());
         if look {
             looked = now;
         }
-        for id in visible.iter().filter(|_| look) {
+        for id in plan.targets.iter().filter(|_| look) {
             let p = if let Some(c) = src.screens.get_mut(id) {
                 let p = c.poll(&g, &dev);
                 sh.problem(id, c.error.clone());
@@ -468,36 +469,32 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
                 None => src.pics.remove(id).inspect(|_| g.changed()),
             };
         }
-        src.screens.iter_mut().filter(|(id, _)| !visible.contains(*id)).for_each(|(_, c)| c.rest());
+        src.screens.iter_mut().filter(|(id, _)| !plan.targets.contains(id)).for_each(|(_, c)| c.rest());
 
-        let pages: HashSet<String> = shows.iter().flat_map(|s| st.quads(s, false).into_iter().chain(st.quads(s, true))).filter(|q| is_page(&q.kind)).map(|q| q.source).collect();
-        src.webs.iter_mut().filter(|(id, _)| !pages.contains(*id)).for_each(|(_, c)| c.rest());
-        let mut now_on: Vec<String> = pages.iter().cloned().collect();
-        now_on.sort();
-        if now_on != on_pages {
-            on_pages = now_on;
+        src.webs.iter_mut().filter(|(id, _)| !plan.pages.contains(id)).for_each(|(_, c)| c.rest());
+        if plan.pages != on_pages {
+            on_pages.clone_from(&plan.pages);
             crate::web::show(on_pages.clone());
         }
-        for id in pages {
-            if let Some(p) = src.webs.get_mut(&id).and_then(|c| c.poll(&g, &dev)) {
-                src.pics.insert(id, p);
+        for id in &plan.pages {
+            if let Some(p) = src.webs.get_mut(id).and_then(|c| c.poll(&g, &dev)) {
+                src.pics.insert(id.clone(), p);
             }
         }
-        let on: HashSet<String> = shows.iter().flat_map(|s| st.quads(s, false).into_iter().chain(st.quads(s, true))).filter(|q| q.kind == "video").map(|q| q.source).collect();
-        src.vids.retain(|id, _| on.contains(id));
-        for id in on {
-            let Some(v) = st.video(&id) else { continue };
-            if src.vids.get(&id).is_none_or(|x| x.0 != v) {
+        src.vids.retain(|id, _| plan.videos.iter().any(|v| v.0 == *id));
+        for (id, v) in &plan.videos {
+            let Some(v) = v else { continue };
+            if src.vids.get(id).is_none_or(|x| x.0 != *v) {
                 let p = Player::new(std::path::Path::new(&v.path), 1.0, v.repeat, v.sound, &g, sh.log.clone());
-                src.vids.insert(id.clone(), (v, p, false));
+                src.vids.insert(id.clone(), (v.clone(), p, false));
             }
-            let (v, p, over) = src.vids.get_mut(&id).unwrap();
-            sh.problem(&id, p.error.lock().unwrap().clone());
+            let (v, p, over) = src.vids.get_mut(id).unwrap();
+            sh.problem(id, p.error.lock().unwrap().clone());
             match p.poll(&g) {
-                Ok(Some(pic)) => drop(src.pics.insert(id, pic)),
+                Ok(Some(pic)) => drop(src.pics.insert(id.clone(), pic)),
                 Ok(None) => {}
                 Err(()) => {
-                    if v.end == "hide" && src.pics.remove(&id).is_some() {
+                    if v.end == "hide" && src.pics.remove(id).is_some() {
                         g.changed();
                     }
                     if !std::mem::replace(over, true) {
@@ -564,7 +561,7 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
             // A still scene (or a 30 fps game at 60 fps) isn't drawn twice.
             let stamp = g.stamp.load(Relaxed);
             if p.drawn != stamp {
-                g.scene(&p.to, &st.quads(&scene, i == 1), &src.pics);
+                g.scene(&p.to, plan.quads(&scene, i == 1), &src.pics);
                 p.drawn = stamp;
             }
             if shown[i].is_none() && change.is_none() {
@@ -581,7 +578,7 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
                     p.from = Some(g.target(sp.w, sp.h)?);
                 }
                 let f = p.from.as_ref().unwrap();
-                g.scene(f, &st.quads(&c.old, i == 1), &src.pics);
+                g.scene(f, plan.quads(&c.old, i == 1), &src.pics);
                 let t = ((now - c.t0) as f32 / c.us as f32).clamp(0.0, 1.0);
                 let mix = p.mix.as_ref().unwrap();
                 let over = sting.get(((now - c.t0) * STING_FPS / 1_000_000) as usize).or(sting.last());
@@ -600,7 +597,7 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
                 }
                 let e = edit[i].as_mut().unwrap();
                 if e.1 != stamp {
-                    g.scene(&e.0, &st.quads(&st.studio.scene, i == 1), &src.pics);
+                    g.scene(&e.0, plan.quads(&st.studio.scene, i == 1), &src.pics);
                     e.1 = stamp;
                 }
             }

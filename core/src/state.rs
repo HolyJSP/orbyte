@@ -250,7 +250,102 @@ pub fn is_page(kind: &str) -> bool {
     matches!(kind, "browser" | "alert" | "chat" | "lottie" | "plugin")
 }
 
+/// Put what the interface sent into what's kept (`latest` and `air`), and read the result.
+///
+/// Usually only the settings that changed arrive (`part`), so moving a fader doesn't send every
+/// scene. If the result makes no sense, everything stays as it was.
+pub fn merge(latest: &mut serde_json::Value, air: &mut serde_json::Value, v: &serde_json::Value) -> Result<State, String> {
+    let new = v["s"].as_object().ok_or("Nothing was sent")?;
+    let whole = v["part"] != true;
+    if !whole && !latest["S"].is_object() {
+        return Err("Only a part was sent".into());
+    }
+    let old_air = v.get("air").map(|a| std::mem::replace(air, a.clone()));
+    let old = if whole {
+        Err(std::mem::replace(latest, serde_json::json!({ "S": new, "docks": v["docks"] })))
+    } else {
+        let docks = std::mem::replace(&mut latest["docks"], v["docks"].clone());
+        let all = latest["S"].as_object_mut().unwrap();
+        Ok((docks, new.iter().map(|(k, x)| (k.clone(), all.insert(k.clone(), x.clone()))).collect::<Vec<_>>()))
+    };
+    let read = || -> Result<State, serde_json::Error> {
+        let mut s = State::deserialize(&latest["S"])?;
+        // Studio mode: viewers see a frozen copy, listed first. What's saved stays clean.
+        if air["scenes"].as_array().is_some_and(|a| !a.is_empty()) {
+            let mut shown = Vec::<Scene>::deserialize(&air["scenes"])?;
+            shown.append(&mut s.scenes);
+            s.scenes = shown;
+            s.studio = Studio { on: true, scene: std::mem::replace(&mut s.scene, air["scene"].as_str().unwrap_or("").into()) };
+            if air["cut"] == true {
+                s.trans = "cut".into();
+            }
+        }
+        Ok(s)
+    };
+    read().map_err(|e| {
+        match old {
+            Err(all) => *latest = all,
+            Ok((docks, keys)) => {
+                latest["docks"] = docks;
+                let all = latest["S"].as_object_mut().unwrap();
+                for (k, x) in keys {
+                    match x {
+                        Some(x) => drop(all.insert(k, x)),
+                        None => drop(all.remove(&k)),
+                    }
+                }
+            }
+        }
+        if let Some(a) = old_air {
+            *air = a;
+        }
+        e.to_string()
+    })
+}
+
+/// What the scenes on screen need, worked out once and kept until something changes.
+#[derive(Default)]
+pub struct Plan {
+    shows: Vec<String>,
+    quads: Vec<[Vec<Quad>; 2]>,
+    /// Monitors, windows and cameras to copy from.
+    pub targets: Vec<String>,
+    /// Sources that are web pages, in a steady order.
+    pub pages: Vec<String>,
+    pub videos: Vec<(String, Option<Video>)>,
+}
+impl Plan {
+    pub fn new(st: &State, shows: &[&str]) -> Plan {
+        let mut p = Plan { shows: shows.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        p.quads = shows.iter().map(|s| [st.quads(s, false), st.quads(s, true)]).collect();
+        let sorted = |pick: &dyn Fn(&Quad) -> Option<&String>| {
+            let mut all: Vec<String> = p.quads.iter().flatten().flatten().filter_map(pick).cloned().collect();
+            all.sort();
+            all.dedup();
+            all
+        };
+        let targets = sorted(&|q| (!q.target.is_empty()).then_some(&q.target));
+        let pages = sorted(&|q| is_page(&q.kind).then_some(&q.source));
+        let videos = sorted(&|q| (q.kind == "video").then_some(&q.source)).into_iter().map(|id| { let v = st.video(&id); (id, v) }).collect();
+        (p.targets, p.pages, p.videos) = (targets, pages, videos);
+        p
+    }
+    pub fn is_for(&self, shows: &[&str]) -> bool {
+        self.shows.iter().map(|s| s.as_str()).eq(shows.iter().copied())
+    }
+    pub fn quads(&self, scene: &str, vertical: bool) -> &[Quad] {
+        self.shows.iter().position(|s| s == scene).map_or(&[], |i| &self.quads[i][vertical as usize])
+    }
+}
+
 impl State {
+    /// Would both make the same picture? Then only sound changed, and nothing needs drawing again.
+    /// Every setting is named, so a new one can't be forgotten here.
+    pub fn same_but_sound(&self, o: &State) -> bool {
+        let State { ch: _, scene, scenes, out, enc, codec, studio, split, vcam, trans, trans_ms, sting, auto, style, adapt, keep, clip, plug, kf, bframes, effort, pfps, eco } = self;
+        *scene == o.scene && *scenes == o.scenes && *out == o.out && *enc == o.enc && *codec == o.codec && *studio == o.studio && *split == o.split && *vcam == o.vcam && *trans == o.trans && *trans_ms == o.trans_ms && *sting == o.sting
+            && *auto == o.auto && *style == o.style && *adapt == o.adapt && *keep == o.keep && *clip == o.clip && *plug == o.plug && *kf == o.kf && *bframes == o.bframes && *effort == o.effort && *pfps == o.pfps && *eco == o.eco
+    }
     pub fn pages(&self) -> Vec<Page> {
         let all = self.scenes.iter().flat_map(|s| &s.src).filter(|s| is_page(&s.kind) && (s.kind != "browser" || !s.opt["file"].as_str().unwrap_or("").is_empty() || s.url.starts_with("https://") || s.url.starts_with("http://")));
         all.map(|s| Page { id: s.id.clone(), kind: s.kind.clone(), url: s.url.clone(), w: size(s.w, 800), h: size(s.h, 450), css: s.css.clone(), opt: s.opt.clone() }).filter({
@@ -330,6 +425,39 @@ mod tests {
         assert_eq!(q[1].clip, [0.5, 0.5, 0.5, 0.5]); // clipped to the nested scene
         assert!(q.len() < 10); // a scene that contains itself stops
         assert!(s.quads("missing", false).is_empty());
+    }
+    #[test]
+    fn small_changes_add_up() {
+        use serde_json::{Value, json};
+        let (mut all, mut air) = (Value::Null, Value::Null);
+        assert!(merge(&mut all, &mut air, &json!({ "part": true, "s": { "ch": [] } })).is_err() && all.is_null()); // nothing to add to yet
+        let a = merge(&mut all, &mut air, &json!({ "s": { "scene": "a", "scenes": [{ "id": "a" }, { "id": "b" }], "ch": [{ "id": "m", "v": 80 }], "acts": [1] }, "docks": 1, "air": null })).unwrap();
+        let b = merge(&mut all, &mut air, &json!({ "part": true, "s": { "ch": [{ "id": "m", "v": 20 }] }, "docks": 2 })).unwrap();
+        assert_eq!((b.ch[0].v, b.scenes.len(), &all["docks"], &all["S"]["acts"]), (20.0, 2, &json!(2), &json!([1])));
+        assert!(a.same_but_sound(&b) && a != b);
+        let c = merge(&mut all, &mut air, &json!({ "part": true, "s": { "acts": [1, 2] }, "docks": 2 })).unwrap();
+        assert_eq!(b, c); // activity is saved, but nothing about the stream changed
+        let was = (all.clone(), air.clone());
+        assert!(merge(&mut all, &mut air, &json!({ "part": true, "s": { "new": 1, "scenes": 7 }, "docks": 3, "air": 4 })).is_err());
+        assert_eq!((&all, &air), (&was.0, &was.1)); // refused as a whole
+        let d = merge(&mut all, &mut air, &json!({ "part": true, "s": {}, "docks": 2, "air": { "scene": "a~1", "cut": true, "scenes": [{ "id": "a~1" }] } })).unwrap();
+        assert_eq!((d.scene.as_str(), d.studio.scene.as_str(), d.studio.on, d.scenes.len(), d.trans.as_str()), ("a~1", "a", true, 3, "cut"));
+        assert_eq!(all["S"]["scenes"].as_array().unwrap().len(), 2); // the copy isn't saved
+        let e = merge(&mut all, &mut air, &json!({ "part": true, "s": { "scene": "b" }, "docks": 2 })).unwrap();
+        assert_eq!((e.scene.as_str(), e.studio.scene.as_str()), ("a~1", "b")); // still in studio mode
+        assert!(!c.same_but_sound(&e));
+        assert!(!merge(&mut all, &mut air, &json!({ "part": true, "s": {}, "docks": 2, "air": null })).unwrap().studio.on);
+    }
+    #[test]
+    fn a_plan_matches_the_scenes() {
+        let s: State = serde_json::from_str(r##"{"scene":"a","scenes":[{"id":"a","src":[{"id":"1","type":"screen","target":"mon:1","l":[0,0,100,100],"v":[0,0,100,100],"on":true},{"id":"2","type":"scene","ref":"b","l":[50,50,50,50],"v":[0,0,100,50],"on":true}]},
+          {"id":"b","src":[{"id":"p","type":"browser","url":"https://a.example","l":[0,0,50,50],"v":[0,0,50,50],"on":true},{"id":"f","type":"video","opt":{"path":"x.mp4"},"l":[0,0,50,50],"v":[0,0,50,50],"on":true},{"id":"c","type":"cam","target":"cam:1","l":[0,0,50,50],"v":[0,0,0,0],"on":true}]}]}"##).unwrap();
+        let p = Plan::new(&s, &["a", "b"]);
+        for (z, v) in [("a", false), ("a", true), ("b", false), ("b", true)] {
+            assert_eq!(p.quads(z, v), s.quads(z, v));
+        }
+        assert_eq!((p.targets.join(","), p.pages.join(","), p.videos.len(), p.videos[0].1.as_ref().unwrap().path.as_str()), ("cam:1,mon:1".into(), "p".into(), 1, "x.mp4"));
+        assert!(p.is_for(&["a", "b"]) && !p.is_for(&["a"]) && p.quads("gone", false).is_empty());
     }
     #[test]
     fn studio_mode_keeps_what_viewers_see() {

@@ -6,7 +6,9 @@ pub fn nals(d: &[u8]) -> Vec<&[u8]> {
     let mut starts = Vec::new(); // (start code position, first payload byte)
     let mut i = 0;
     while i + 3 <= d.len() {
-        if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 {
+        if d[i + 2] > 1 {
+            i += 3; // no start code can hold this byte, so none begins before it
+        } else if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 {
             let from = if i > 0 && d[i - 1] == 0 { i - 1 } else { i };
             starts.push((from, i + 3));
             i += 3;
@@ -111,6 +113,20 @@ pub fn avc_config(sps: &[u8], pps: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finds_every_start_code() {
+        // Every mix of the bytes that matter, checked against looking at each place in turn.
+        let mut seed = 7u32;
+        for len in 0..400usize {
+            let d: Vec<u8> = (0..len).map(|_| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); [0, 0, 0, 1, 1, 2, 9][(seed >> 24) as usize % 7] }).collect();
+            let (mut at, mut i) = (vec![], 0);
+            while i + 3 <= d.len() {
+                if d[i..i + 3] == [0, 0, 1] { at.push((if i > 0 && d[i - 1] == 0 { i - 1 } else { i }, i + 3)); i += 3 } else { i += 1 }
+            }
+            let want: Vec<&[u8]> = at.iter().enumerate().map(|(n, a)| { let e = at.get(n + 1).map_or(d.len(), |x| x.0).max(a.1); let x = &d[a.1..e]; &x[..x.iter().rposition(|b| *b != 0).map_or(0, |p| p + 1)] }).filter(|x| !x.is_empty()).collect();
+            assert_eq!(nals(&d), want);
+        }
+    }
     #[test]
     fn splits_mixed_start_codes_and_padding() {
         let d = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 9, 0, 0, 0, 0, 1, 0x41, 7];

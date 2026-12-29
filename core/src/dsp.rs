@@ -48,7 +48,9 @@ impl Biquad {
 }
 
 enum Unit {
-    Noise { st: [Box<DenoiseState<'static>>; 2], inp: VecDeque<f32>, out: VecDeque<f32> },
+    /// A mic is one sound on both sides, so one pass does for both until the sides differ (`wide`).
+    /// `still` counts blocks of silence, which need no work once the last sound has faded.
+    Noise { st: [Box<DenoiseState<'static>>; 2], wide: bool, still: u32, inp: VecDeque<f32>, out: VecDeque<f32> },
     Gate { env: f32, gain: f32, open: bool },
     Comp { env: f32 },
     Limit { gain: f32 },
@@ -66,7 +68,7 @@ pub struct Chain {
 
 fn build(k: &str) -> Option<Unit> {
     Some(match k {
-        "noise" => Unit::Noise { st: [DenoiseState::new(), DenoiseState::new()], inp: VecDeque::new(), out: VecDeque::new() },
+        "noise" => Unit::Noise { st: [DenoiseState::new(), DenoiseState::new()], wide: false, still: 0, inp: VecDeque::new(), out: VecDeque::new() },
         "gate" => Unit::Gate { env: 0.0, gain: 0.0, open: false },
         "comp" => Unit::Comp { env: 0.0 },
         "limit" => Unit::Limit { gain: 1.0 },
@@ -113,14 +115,14 @@ impl Chain {
                     }
                 }
                 Unit::Comp { env } => {
-                    let (thr, ratio) = (p(0, -18.0), p(1, 4.0).max(1.0));
+                    let (thr, ratio) = (db(p(0, -18.0)), p(1, 4.0).max(1.0));
+                    let bend = 1.0 / ratio - 1.0;
                     let (att, rel) = (coef(6.0), coef(80.0));
                     for s in buf.chunks_exact_mut(2) {
                         let x = s[0].abs().max(s[1].abs());
                         *env = x + (*env - x) * if x > *env { att } else { rel };
-                        let over = 20.0 * env.max(1e-6).log10() - thr;
-                        if over > 0.0 {
-                            let g = db(-over * (1.0 - 1.0 / ratio));
+                        if *env > thr {
+                            let g = (*env / thr).powf(bend);
                             s[0] *= g;
                             s[1] *= g;
                         }
@@ -172,19 +174,33 @@ impl Chain {
                         *s = q.pop_front().unwrap_or(0.0);
                     }
                 }
-                Unit::Noise { st, inp, out } => {
+                Unit::Noise { st, wide, still, inp, out } => {
                     const N: usize = DenoiseState::FRAME_SIZE;
                     let mix = p(0, 60.0).clamp(0.0, 100.0) / 100.0;
                     inp.extend(buf.iter());
                     while inp.len() >= N * 2 {
-                        let block: Vec<f32> = inp.drain(..N * 2).collect();
+                        let mut dry = [[0f32; N]; 2];
+                        for (i, s) in inp.drain(..N * 2).enumerate() {
+                            dry[i % 2][i / 2] = s * 32767.0;
+                        }
+                        *still = if dry.iter().flatten().all(|s| *s == 0.0) { still.saturating_add(1) } else { 0 };
+                        if *still > 100 {
+                            out.extend([0.0; N * 2]);
+                            continue;
+                        }
+                        if !*wide && dry[0] != dry[1] {
+                            *wide = true;
+                            st[1] = st[0].clone();
+                        }
                         let mut done = [[0f32; N]; 2];
-                        for ch in 0..2 {
-                            let dry: Vec<f32> = block.iter().skip(ch).step_by(2).map(|s| s * 32767.0).collect();
-                            st[ch].process_frame(&mut done[ch], &dry);
-                            for (d, w) in dry.iter().zip(done[ch].iter_mut()) {
+                        for ch in 0..1 + *wide as usize {
+                            st[ch].process_frame(&mut done[ch], &dry[ch]);
+                            for (d, w) in dry[ch].iter().zip(done[ch].iter_mut()) {
                                 *w = (d + (*w - d) * mix) / 32767.0;
                             }
+                        }
+                        if !*wide {
+                            done[1] = done[0];
                         }
                         for i in 0..N {
                             out.extend([done[0][i], done[1][i]]);
@@ -234,6 +250,55 @@ mod tests {
         let d = peak(&run(&fx("duck", &[12.0]), true, tone(440.0, 0.5, n)));
         assert!((d - 0.125).abs() < 0.01, "{d}");
         assert!(peak(&run(&fx("duck", &[12.0]), false, tone(440.0, 0.5, n))) > 0.49);
+    }
+    /// The short cuts in noise removal must not be heard: the same sound as doing all the work.
+    #[test]
+    fn noise_removal_shortcuts_change_nothing() {
+        const N: usize = DenoiseState::FRAME_SIZE;
+        let mut seed = 88172645463325252u64;
+        let mut hiss = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed as f64 / u64::MAX as f64) as f32 - 0.5) * 0.1
+        };
+        // Two seconds from a mic, two of silence, one more from the mic, then real stereo.
+        let all: Vec<f32> = (0..300_000)
+            .flat_map(|i| {
+                let v = (i as f32 * 0.02).sin() * 0.2 + hiss();
+                match i / 48_000 { 2 | 3 => [0.0; 2], 0..=4 => [v; 2], _ => [v, v * 0.5 + hiss()] }
+            })
+            .collect();
+        let mut st = [DenoiseState::new(), DenoiseState::new()];
+        let mut want = Vec::new();
+        for b in all.chunks_exact(N * 2) {
+            let mut done = [[0f32; N]; 2];
+            for ch in 0..2 {
+                let dry: Vec<f32> = b.iter().skip(ch).step_by(2).map(|s| s * 32767.0).collect();
+                st[ch].process_frame(&mut done[ch], &dry);
+            }
+            want.extend((0..N).flat_map(|i| [done[0][i] / 32767.0, done[1][i] / 32767.0]));
+        }
+        let (mut c, mut got) = (Chain::default(), all.clone());
+        got.truncate(want.len());
+        got.chunks_mut(N * 2).for_each(|x| c.run(&fx("noise", &[100.0]), false, x));
+        let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(worst < 1e-5, "{worst}");
+    }
+    #[test]
+    fn compressor_follows_the_textbook() {
+        let mut c = Chain::default();
+        let (att, rel) = (coef(6.0), coef(80.0));
+        let mut env = 0f32;
+        let mut b: Vec<f32> = (0..20_000).flat_map(|i| [(i as f32 * 0.05).sin() * (i as f32 / 20_000.0); 2]).collect();
+        let dry = b.clone();
+        c.run(&fx("comp", &[-20.0, 4.0]), false, &mut b);
+        for (d, w) in dry.chunks_exact(2).zip(b.chunks_exact(2)) {
+            let x = d[0].abs();
+            env = x + (env - x) * if x > env { att } else { rel };
+            let over = (20.0 * env.max(1e-6).log10() + 20.0).max(0.0);
+            assert!((w[0] - d[0] * db(-over * 0.75)).abs() < 1e-5);
+        }
     }
     #[test]
     fn eq_moves_only_its_band() {

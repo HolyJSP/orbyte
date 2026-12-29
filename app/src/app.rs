@@ -12,6 +12,7 @@ use orbyte_core::adapt::Adapt;
 use orbyte_core::feeds::{self, Out};
 use orbyte_core::marks::{Marks, Spot};
 use orbyte_core::remote::{self, Remote};
+use orbyte_core::state::merge;
 use orbyte_core::twitch::{self, Twitch};
 use orbyte_core::sites::{self, Kick, Login, YouTube};
 use orbyte_core::{obs, plugins, speed, update};
@@ -1124,31 +1125,31 @@ impl App {
             // The page of the profile before may still be sending; its scenes don't belong here.
             "state" if v["p"].as_str().is_some_and(|p| p != self.profiles.active) => {}
             "state" => {
-                // Studio mode: viewers see a frozen copy, listed first. What's saved stays clean.
-                let mut raw = v["s"].clone();
-                if let Some(a) = v["air"]["scenes"].as_array().filter(|a| !a.is_empty()) {
-                    raw["studio"] = json!({ "on": true, "scene": raw["scene"] });
-                    raw["scene"] = v["air"]["scene"].clone();
-                    raw["scenes"] = a.iter().chain(v["s"]["scenes"].as_array().into_iter().flatten()).cloned().collect();
-                    if v["air"]["cut"] == true {
-                        raw["trans"] = json!("cut");
+                let now = match merge(&mut self.latest, &mut self.air, v) {
+                    Ok(s) => s,
+                    Err(_) if v["part"] == true => {
+                        self.send(json!({ "t": "resend" }));
+                        return Ok(());
                     }
-                }
-                match serde_json::from_value::<orbyte_core::state::State>(raw) {
-                    Ok(s) => {
-                        let want = s.pages();
+                    Err(e) => return Err(format!("Settings weren't understood: {e}")),
+                };
+                self.dirty.get_or_insert(Instant::now());
+                let was = studio.shared.state.read().unwrap().clone();
+                // Saving a chat size or a new follow changes nothing about the stream.
+                if *was != now {
+                    let sound = was.same_but_sound(&now);
+                    if !sound {
+                        let want = now.pages();
                         if let (Some(p), true) = (&self.pages, want != self.page_list) {
                             p.send(Msg::Pages(want.clone()));
                             self.page_list = want;
                         }
-                        *studio.shared.state.write().unwrap() = Arc::new(s);
-                        crate::bell::changed();
                     }
-                    Err(e) => return Err(format!("Settings weren't understood: {e}")),
+                    *studio.shared.state.write().unwrap() = Arc::new(now);
+                    if !sound {
+                        crate::bell::changed(); // the mixer looks for itself, many times a second
+                    }
                 }
-                self.latest = json!({ "S": v["s"], "docks": v["docks"] });
-                self.air = v["air"].clone();
-                self.dirty.get_or_insert(Instant::now());
             }
             "layout" => {
                 if let Ok(l) = serde_json::from_value(v["l"].clone()) {
@@ -1670,6 +1671,39 @@ impl App {
                     }
                     x.post(&m).await?;
                     Ok(Some(json!({ "t": "x_posted" })))
+                });
+            }
+            "discord_save" => {
+                let (d, was, p) = (sites::Discord::new(&text("link"))?, accounts::profile(), self.proxy.clone());
+                self.job(async move {
+                    let name = d.check().await?;
+                    if accounts::profile() != was {
+                        return Ok(None);
+                    }
+                    accounts::set_secret("discord-webhook", &d.link())?;
+                    let _ = p.send_event(Ev::Ipc(json!({ "t": "discord_saved", "name": name })));
+                    Ok(Some(json!({ "t": "toast", "m": "Discord is connected" })))
+                });
+            }
+            "discord_saved" => {
+                self.accounts.discord_name = text("name");
+                self.accounts_changed();
+            }
+            "discord_remove" => {
+                accounts::set_secret("discord-webhook", "")?;
+                self.accounts.discord_name.clear();
+                self.accounts_changed();
+            }
+            "discord_post" => {
+                let (m, title, test) = (text("text"), text("title"), v["test"] == true);
+                if m.trim().is_empty() {
+                    return Err("Write something to post first".into());
+                }
+                let ping = sites::Ping::new(&text("ping"), &text("role"))?;
+                let d = sites::Discord::new(&accounts::secret("discord-webhook").ok_or("Paste your Discord webhook link first, in Settings, Connections")?)?;
+                self.job(async move {
+                    d.post(&m, &ping, &title).await?;
+                    Ok(Some(json!({ "t": "discord_posted", "test": test })))
                 });
             }
             "yt_privacy" => {

@@ -26,9 +26,13 @@ impl Feed {
             return;
         }
         self.primed = self.q.len() >= out.len();
-        for s in out.iter_mut() {
-            *s = self.q.pop_front().unwrap_or(0.0);
-        }
+        let n = self.q.len().min(out.len());
+        let (a, b) = self.q.as_slices();
+        let cut = a.len().min(n);
+        out[..cut].copy_from_slice(&a[..cut]);
+        out[cut..n].copy_from_slice(&b[..n - cut]);
+        out[n..].fill(0.0);
+        self.q.drain(..n);
     }
 }
 
@@ -85,6 +89,19 @@ pub fn fader(v: f32) -> f32 {
     if v < 1.0 { 0.0 } else { crate::dsp::db((v.min(100.0) - 100.0) * 0.6) }
 }
 
+/// The highest sample. Eight at a time, which the processor can do in one go.
+fn loudest(b: &[f32]) -> f32 {
+    let mut top = [0f32; 8];
+    let (all, rest) = b.as_chunks::<8>();
+    for c in all {
+        for i in 0..8 {
+            let v = c[i].abs();
+            top[i] = if v > top[i] { v } else { top[i] };
+        }
+    }
+    top.into_iter().chain(rest.iter().map(|s| s.abs())).fold(0.0, f32::max)
+}
+
 impl Mixer {
     /// `pull` fills a buffer with a channel's captured sound.
     pub fn mix(&mut self, ch: &[Channel], frames: usize, split: bool, mut pull: impl FnMut(&str, &mut [f32])) -> Mixed {
@@ -100,11 +117,14 @@ impl Mixer {
             self.chains.entry(c.id.clone()).or_default().run(&c.fx, voice, &mut b);
             let to = if c.mute || c.away { 0.0 } else { fader(c.v) };
             let from = self.gains.insert(c.id.clone(), to).unwrap_or(to);
-            let mut peak = 0f32;
-            for (i, s) in b.iter_mut().enumerate() {
-                *s *= from + (to - from) * (i / 2) as f32 / frames as f32; // no clicks on fader moves
-                peak = peak.max(s.abs());
+            if from != to {
+                for (i, s) in b.iter_mut().enumerate() {
+                    *s *= from + (to - from) * (i / 2) as f32 / frames as f32; // no clicks on fader moves
+                }
+            } else if to != 1.0 {
+                b.iter_mut().for_each(|s| *s *= to);
             }
+            let peak = loudest(&b);
             if c.mic && peak > 0.03 {
                 self.voice_hold = (24000 / frames.max(1)) as u32; // half a second
             }
@@ -164,6 +184,30 @@ mod tests {
         assert!(f.q.len() <= PRIME + 1);
         f.pull(&mut b);
         assert_eq!(b, [1.0; 8]);
+    }
+    #[test]
+    fn feed_keeps_order_when_it_wraps_and_runs_dry() {
+        let mut f = Feed::default();
+        let (mut n, mut want) = (0f32, 0f32);
+        f.push(&vec![0.0; PRIME]);
+        let mut b = vec![0.0; PRIME];
+        f.pull(&mut b);
+        for _ in 0..40 {
+            f.push(&(0..3000).map(|_| { n += 1.0; n }).collect::<Vec<_>>());
+            let mut b = [0.0; 3000];
+            f.pull(&mut b);
+            for s in b.iter().filter(|s| **s != 0.0) {
+                want += 1.0;
+                assert_eq!(*s, want);
+            }
+        }
+        assert!(want > 100_000.0);
+        f.push(&vec![5.0; PRIME + 10]);
+        let mut b = vec![9.0; PRIME + 9000];
+        f.primed = true;
+        f.pull(&mut b);
+        assert_eq!(b.last(), Some(&0.0)); // too little sound: the rest is silence
+        assert_eq!(loudest(&[0.1, -0.9, 0.2, 0.0, 0.0, 0.0, 0.0, 0.3, 0.4, -0.95]), 0.95);
     }
     #[test]
     fn converts_to_48k_stereo() {

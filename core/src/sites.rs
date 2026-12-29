@@ -501,10 +501,170 @@ impl X {
     }
 }
 
+/// Posting in a Discord channel through a webhook: a link the server's owner makes for that one channel.
+/// Anyone with the link can post there, so it's kept like a password and never put in an error.
+pub struct Discord {
+    http: reqwest::Client,
+    api: String,
+    id: String,
+    token: String,
+    thread: Option<String>,
+}
+/// Who gets a notification.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ping {
+    Nobody,
+    Here,
+    Everyone,
+    Role(String),
+}
+impl Ping {
+    /// A role can be pasted as its number or as Discord writes it, <@&number>.
+    pub fn new(kind: &str, role: &str) -> Result<Ping, String> {
+        Ok(match kind {
+            "here" => Ping::Here,
+            "everyone" => Ping::Everyone,
+            "role" => {
+                let n = role.trim().trim_start_matches("<@&").trim_end_matches('>');
+                if !snowflake(n) {
+                    return Err("That role ID isn't right. It's a long number: right-click the role in Discord and pick Copy Role ID.".into());
+                }
+                Ping::Role(n.into())
+            }
+            _ => Ping::Nobody,
+        })
+    }
+}
+fn snowflake(s: &str) -> bool {
+    (15..=21).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+impl Discord {
+    /// Only takes Discord's own addresses, so a wrong paste can't send your posts somewhere else.
+    pub fn new(link: &str) -> Result<Discord, String> {
+        let bad = || "That isn't a Discord webhook link. It starts with https://discord.com/api/webhooks/".to_string();
+        let u = reqwest::Url::parse(link.trim()).map_err(|_| bad())?;
+        let host = u.host_str().unwrap_or("");
+        if u.scheme() != "https" || u.port().is_some() || !["discord.com", "ptb.discord.com", "canary.discord.com", "discordapp.com"].contains(&host) {
+            return Err(bad());
+        }
+        let p: Vec<&str> = u.path_segments().map(|s| s.filter(|s| !s.is_empty()).collect()).unwrap_or_default();
+        let at = p.iter().position(|s| *s == "webhooks").ok_or_else(bad)?;
+        let (Some(id), Some(token)) = (p.get(at + 1), p.get(at + 2)) else { return Err(bad()) };
+        if p[0] != "api" || !snowflake(id) || token.len() < 20 || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err(bad());
+        }
+        let thread = u.query_pairs().find(|q| q.0 == "thread_id").map(|q| q.1.to_string()).filter(|t| snowflake(t));
+        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(15)).build().map_err(|_| "Couldn't start a connection")?;
+        Ok(Discord { http, api: "https://discord.com/api/v10".into(), id: id.to_string(), token: token.to_string(), thread })
+    }
+    /// The link in one standard form, for keeping.
+    pub fn link(&self) -> String {
+        format!("https://discord.com/api/webhooks/{}/{}{}", self.id, self.token, self.thread.as_ref().map(|t| format!("?thread_id={t}")).unwrap_or_default())
+    }
+    fn url(&self) -> String {
+        format!("{}/webhooks/{}/{}", self.api, self.id, self.token)
+    }
+    fn no(code: u16, v: &Value) -> String {
+        match code {
+            401 | 403 | 404 => "Discord doesn't know that webhook any more. Make a new one and paste its link in Orbyte.".into(),
+            429 => "Discord is asking Orbyte to slow down. Try again in a minute.".into(),
+            _ => format!("Discord said no ({code}): {}", v["message"].as_str().unwrap_or("no reason given")),
+        }
+    }
+    /// Asks Discord whether the link works. Gives the webhook's name, and posts nothing.
+    pub async fn check(&self) -> Result<String, String> {
+        let r = self.http.get(self.url()).send().await.map_err(|_| "Couldn't reach Discord")?;
+        let (ok, code) = (r.status().is_success(), r.status().as_u16());
+        let v: Value = r.json().await.unwrap_or(Value::Null);
+        if ok { Ok(v["name"].as_str().unwrap_or("Webhook").into()) } else { Err(Self::no(code, &v)) }
+    }
+    /// What Discord gets. Only the ping you picked can notify anyone, whatever a title says.
+    fn message(text: &str, ping: &Ping) -> Value {
+        let calm = text.trim().replace("@everyone", "@\u{200b}everyone").replace("@here", "@\u{200b}here");
+        let (first, allow) = match ping {
+            Ping::Nobody => (String::new(), json!({ "parse": [] })),
+            Ping::Here => ("@here ".into(), json!({ "parse": ["everyone"] })),
+            Ping::Everyone => ("@everyone ".into(), json!({ "parse": ["everyone"] })),
+            Ping::Role(id) => (format!("<@&{id}> "), json!({ "parse": [], "roles": [id] })),
+        };
+        json!({ "content": format!("{first}{calm}").chars().take(2000).collect::<String>(), "allowed_mentions": allow })
+    }
+    /// `title` names the new post if the channel is a forum.
+    pub async fn post(&self, text: &str, ping: &Ping, title: &str) -> Result<(), String> {
+        let mut m = Self::message(text, ping);
+        for forum in [false, true] {
+            if forum {
+                let t: String = title.trim().chars().take(100).collect();
+                m["thread_name"] = json!(if t.is_empty() { "Live now".into() } else { t });
+            }
+            let mut q = vec![("wait", "true")];
+            if let Some(t) = &self.thread {
+                q.push(("thread_id", t));
+            }
+            let r = self.http.post(self.url()).query(&q).json(&m).send().await.map_err(|_| "Couldn't reach Discord")?;
+            let (ok, code) = (r.status().is_success(), r.status().as_u16());
+            if ok {
+                return Ok(());
+            }
+            let v: Value = r.json().await.unwrap_or(Value::Null);
+            if !forum && self.thread.is_none() && v["code"] == 220001 {
+                continue; // a forum channel, where every message starts a post with a name
+            }
+            return Err(Self::no(code, &v));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    const HOOK: &str = "https://discord.com/api/webhooks/123456789012345678/abcDEF_ghi-jklMNOpqrSTUvwx";
+    #[test]
+    fn takes_only_real_discord_links() {
+        assert_eq!(Discord::new(&format!("  {HOOK}/ ")).unwrap().link(), HOOK);
+        assert_eq!(Discord::new(&HOOK.replace("discord.com/api", "canary.discord.com/api/v10")).unwrap().link(), HOOK);
+        assert_eq!(Discord::new(&format!("{HOOK}?thread_id=223456789012345678&x=1")).unwrap().link(), format!("{HOOK}?thread_id=223456789012345678"));
+        for bad in ["", "hello", "https://discord.gg/abc", "http://discord.com/api/webhooks/123456789012345678/abcDEF_ghi-jklMNOpqrSTUvwx", "https://discord.com.evil.io/api/webhooks/123456789012345678/abcDEF_ghi-jklMNOpqrSTUvwx", "https://a@evil.io/api/webhooks/123456789012345678/abcDEF_ghi-jklMNOpqrSTUvwx", "https://discord.com/api/webhooks/123456789012345678", "https://discord.com/api/webhooks/12/abcDEF_ghi-jklMNOpqrSTUvwx"] {
+            assert!(Discord::new(bad).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn pings_only_who_you_picked() {
+        let m = |t: &str, p: Ping| Discord::message(t, &p);
+        let v = m("hi @everyone and @here", Ping::Nobody);
+        assert!(!v["content"].as_str().unwrap().contains("@everyone") && !v["content"].as_str().unwrap().contains("@here"));
+        assert_eq!(v["allowed_mentions"], json!({ "parse": [] }));
+        assert_eq!(m("live", Ping::Here)["content"], "@here live");
+        assert!(!m("@everyone win", Ping::Here)["content"].as_str().unwrap().contains("@everyone"));
+        let r = Ping::new("role", " <@&223456789012345678> ").unwrap();
+        assert_eq!(m("live", r), json!({ "content": "<@&223456789012345678> live", "allowed_mentions": { "parse": [], "roles": ["223456789012345678"] } }));
+        assert!(Ping::new("role", "Subs").is_err());
+        assert_eq!(m(&"é".repeat(3000), Ping::Everyone)["content"].as_str().unwrap().chars().count(), 2000);
+    }
+    #[tokio::test]
+    async fn posts_to_channels_and_forums() {
+        let (url, log) = site(|l, b| match l {
+            l if l.starts_with("GET") => (200, json!({ "name": "Orbyte" })),
+            _ if b.contains("thread_name") => (200, json!({ "id": "1" })),
+            _ if b.contains("forum") => (400, json!({ "code": 220001, "message": "needs a thread" })),
+            _ if b.contains("gone") => (404, json!({ "code": 10015, "message": "Unknown Webhook" })),
+            _ => (200, json!({ "id": "1" })),
+        })
+        .await;
+        let mut d = Discord::new(HOOK).unwrap();
+        d.api = url;
+        assert_eq!(d.check().await.unwrap(), "Orbyte");
+        d.post("live", &Ping::Everyone, "Ranked").await.unwrap();
+        d.post("forum", &Ping::Nobody, "Ranked").await.unwrap();
+        let e = d.post("gone", &Ping::Nobody, "").await.unwrap_err();
+        assert!(e.contains("Make a new one") && !e.contains("abcDEF"));
+        let l = log.lock().unwrap();
+        assert!(l[1].starts_with("POST /webhooks/123456789012345678/abcDEF_ghi-jklMNOpqrSTUvwx?wait=true") && l[1].contains("@everyone live"));
+        assert!(l[3].contains("\"thread_name\":\"Ranked\""));
+    }
 
     type Log = Arc<Mutex<Vec<String>>>;
     /// A tiny site: `answer` gets "METHOD /path?query" and the body.
