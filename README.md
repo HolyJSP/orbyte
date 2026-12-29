@@ -2,7 +2,7 @@
 
 Streaming and recording studio for Windows, written in Rust. MIT licensed. Support: https://discord.gg/CqbzRCGZBA
 
-**Version 0.18.0 is an early test build.** Record something first, then try a real stream.
+**Version 0.20.0 is an early test build.** Record something first, then try a real stream.
 
 ## Run it
 
@@ -176,6 +176,7 @@ Type any delay up to an hour, in seconds or minutes. **Start streams with** sets
 
 - **Emotes:** 7TV, BetterTTV, FrankerFaceZ, Twitch and Kick show as pictures, in the Chat dock and the on-stream chat box. Type part of a name and press Tab to finish it.
 - **Mod tools:** point at a message to remove it, time someone out or ban them. Click a name for their messages, account age and follow date, and longer timeouts. The shield button has slow, followers-only, subs-only and emotes-only modes, announcements and clear chat.
+- **Chat size**: the text size button at the top of Chat makes messages bigger or smaller without changing the rest of Orbyte. Ctrl and the mouse wheel over the chat does the same.
 - **Activity** (follows, subs, tips, raids) shows in the chat, in order and with its time. The Activity tab shows only that. The activity button at the top of the dock picks what shows, pauses alerts, and can give activity its own dock.
 
 After updating, sign in to Twitch and Kick again so the new mod tools are allowed. YouTube and Kick only let apps remove messages, time out and ban.
@@ -201,6 +202,20 @@ Viewers need a sign-in to Twitch, YouTube or Kick, and are checked about once a 
 Right-click the dock's tab to edit, reload or delete it. These docks move, float and tab like the others. The page hides for a moment while a menu or window is over it.
 
 A custom dock can't see or control Orbyte. To make something that can, build a plugin instead. Pop-up windows open in your normal browser, so on sites that sign in with a pop-up, use the site's own user name and password.
+
+## Post to Discord
+
+Settings, Plugins, **Post to Discord**. When you go live, Orbyte posts your title and stream link in one channel of your server. It waits 20 seconds so you can cancel, and posts at most once every 3 hours.
+
+1. In Discord, hover the channel to post in and press its gear, **Edit Channel**.
+2. Open **Integrations**, then **Webhooks**, and make a new one.
+3. Press **Copy Webhook URL** and paste it in Orbyte.
+
+**Who to notify** can be nobody, @here, @everyone or one role. For a role, paste its ID: turn on Developer Mode in Discord's Settings, Advanced, then right-click the role and pick **Copy Role ID**. Only that choice can notify people, even if a title has @everyone in it.
+
+**Link to use** picks what {link} becomes, the same as Post on X, and can be a link of your own. **Send a test** posts without notifying anyone. **Post now**, also in Controls while this is on, gives you 5 seconds to cancel.
+
+The webhook link stays in Windows Credential Manager on this PC. It's never in your settings file or backups, and Orbyte doesn't show it again. Anyone with it can post in that channel, so if it gets out, delete the webhook in Discord and make a new one.
 
 ## Post on X
 
@@ -350,6 +365,8 @@ Keep these when you add a screen or a plugin panel. They were set with the [Unsl
 - Labels, buttons and one-line notes have no full stop.
 
 ## Building
+
+To time the busiest parts of the engine, run `cargo run --release -p orbyte-core --example bench`.
 
 Keep the source outside OneDrive, for example in `C:\orbyte`. A build writes thousands of files, and OneDrive will try to upload them all.
 
