@@ -630,3 +630,9 @@ textarea.code{width:100%;padding:10px 12px;background:var(--in);color:var(--text
 @media(hover:hover) and (pointer:fine){#chat .actl button:hover{background:var(--hov)}}
 .recap{gap:20px 12px;margin:16px 0}.recap>div{min-width:0}.recap b{overflow-wrap:anywhere}.recap small{display:block}
 #marks{flex:1;margin:0 -4px}.arow .mt{display:flex;flex-wrap:wrap;gap:0 12px}
+
+/* 0.19 */
+.csize{display:flex;align-items:center;gap:8px;flex:none;margin-bottom:8px;padding:4px 8px;border-radius:var(--rs);border:1px solid var(--line2)}.csize[hidden]{display:none}.csize input{flex:1;min-width:0}.csize output{min-width:44px;text-align:right;font-size:13px;color:var(--mut);font-variant-numeric:tabular-nums}
+.dping{color:#a9b4ff;background:rgba(88,101,242,.28);border-radius:4px;padding:0 4px;font-weight:500}#dlg #dwarn[hidden],#dlg #drwarn[hidden]{display:none!important}
+#dlg #dtext,#dlg #xtext{width:100%;font:inherit;line-height:1.45;color:var(--text);background:var(--in);border:1px solid var(--line2);border-radius:var(--rs);padding:8px 10px;resize:vertical}#dprev,#xprev{white-space:pre-wrap;overflow-wrap:anywhere;font-weight:400;font-size:14px}#dlg .line+.line{margin-top:12px}.dbtn{margin:0;flex:none;flex-wrap:nowrap}#dlg .line:has(.dbtn){width:100%}#dlg .line:has(.dbtn)>span:first-child{flex:1}
+#dlg .line:has(.dbtn)>span{max-width:none}#dlg .line .dbtn{margin-left:auto;flex:0 0 auto}.csize input{background:linear-gradient(var(--line2),var(--line2)) center/100% 4px no-repeat}
