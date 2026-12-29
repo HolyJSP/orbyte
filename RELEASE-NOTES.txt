@@ -1,3 +1,10 @@
+Busy chats use far less of your processor, and lines slide in only while chat is calm.
+Noise removal on a mic takes about half the work, with exactly the same sound.
+Moving a fader sends only the sound settings, and no longer redraws the picture.
+New follows and saved settings no longer redraw things you can't see.
+Post to Discord when you go live, with your title and link. Notify nobody, @here, @everyone or one role.
+Make chat messages bigger or smaller from the text size button in Chat, or with Ctrl and the mouse wheel.
+Fixed: pressing Enter in the chat box opened the emotes instead of sending.
 Activity is part of the chat now, with times. Give it its own dock from the activity button in Chat.
 F8 saves a clip of the last 45 seconds.
 Delay, Auto scenes and Chat bot are tabs behind Controls, so Scenes and Sources have more room.
