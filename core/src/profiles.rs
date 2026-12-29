@@ -109,6 +109,10 @@ pub fn copy(saved: &Value, logins: &[&str]) -> Value {
     if let Some(x) = s.get_mut("xset").filter(|x| x.is_object()) {
         (x["on"], x["at"]) = (json!(false), json!(0));
     }
+    // The role belongs to the other account's server.
+    if let Some(d) = s.get_mut("dset").filter(|x| x.is_object()) {
+        (d["on"], d["at"], d["ping"], d["role"], d["own"], d["yt"]) = (json!(false), json!(0), json!("none"), json!(""), json!(""), json!(""));
+    }
     if let Some(v) = s.get_mut("vcam").filter(|x| x.is_object()) {
         v["on"] = json!(false);
     }
