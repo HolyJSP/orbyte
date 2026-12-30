@@ -16,7 +16,11 @@ mod capture;
 #[cfg(windows)]
 mod crash;
 #[cfg(windows)]
+mod desk;
+#[cfg(windows)]
 mod encoder;
+#[cfg(windows)]
+mod frame;
 #[cfg(windows)]
 mod gpu;
 #[cfg(windows)]

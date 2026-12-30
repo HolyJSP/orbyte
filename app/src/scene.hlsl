@@ -1,19 +1,19 @@
-// Draws one rectangle: a picture or a colour, with an optional shape, border, glow and colour changes.
+// Draws one rectangle: a picture or a color, with an optional shape, border, glow and color changes.
 cbuffer C : register(b0) {
-  float4 place;   // centre and half size, in pixels
+  float4 place;   // center and half size, in pixels
   float4 screen;  // output width, height, sin and cos of the turn
   float4 uv;      // where in the picture: x, y, width, height
-  float4 tint;    // colour for plain fills; alpha is opacity
-  float4 mode;    // plain colour, ignore transparency, premultiplied, has a shape
+  float4 tint;    // color for plain fills; alpha is opacity
+  float4 mode;    // plain color, ignore transparency, premultiplied, has a shape
   float4 shape;   // kind, corner radius, border width, softness of the edge
-  float4 bcol;    // border colour
-  float4 gcol;    // glow colour and strength
+  float4 bcol;    // border color
+  float4 gcol;    // glow color and strength
   float4 glow;    // offset x, y, size, extra room drawn around the box
-  float4 adj;     // brightness, contrast, colour, turn of the hue
-  float4 key;     // green screen: colour and how close counts
+  float4 adj;     // brightness, contrast, color, turn of the hue
+  float4 key;     // green screen: color and how close counts
   float4 key2;    // softness, spill removal, on, frame only
-  float4 mask;    // centre and half size of the scene this sits in
-  float4 mask2;   // its kind, corner radius, on, unused
+  float4 mask;    // center and half size of the scene this sits in
+  float4 mask2;   // its kind, corner radius, on, sharp scaling
 };
 Texture2D tex : register(t0);
 SamplerState smp : register(s0);
@@ -44,18 +44,60 @@ float edge(float2 p, float2 h, float kind, float r) {
   return length(max(q, 0)) + min(max(q.x, q.y), 0) - r;
 }
 
+// Catmull-Rom: how much a point this far away counts, in pixels of the finished picture.
+float weigh(float t) {
+  t = abs(t);
+  return t < 1 ? (1.5 * t - 2.5) * t * t + 1 : t < 2 ? ((-0.5 * t + 2.5) * t - 4) * t + 2 : 0;
+}
+
+// A picture made smaller. One look per pixel skips parts of it, and text and thin lines suffer first.
+// This looks at everything the new pixel covers: 6 or 8 points each way, the middle two in one go.
+float4 shrink(float2 at, float2 size, float2 s) {
+  float2 mid = at * size, low = min(uv.xy, uv.xy + uv.zw) * size + 0.5, high = max(uv.xy, uv.xy + uv.zw) * size - 0.5;
+  float2 pos[8], w[8];
+  float2 base = floor(mid - 0.5) + 0.5;
+  int k;
+  [unroll] for (k = 0; k < 8; k++) {
+    float2 p = s > 2 ? mid + (k - 3.5) * s * 0.5 : base + (k - 3);
+    pos[k] = p;
+    w[k] = float2(weigh((p.x - mid.x) / s.x), weigh((p.y - mid.y) / s.y));
+  }
+  float2 both = w[3] + w[4], one = s > 2 ? 0 : 1; // next to each other, so the sampler can blend them itself
+  pos[3] = lerp(pos[3], pos[3] + w[4] / both, one);
+  w[3] = lerp(w[3], both, one);
+  w[4] = lerp(w[4], 0, one);
+  float4 sum = 0;
+  float total = 0;
+  [loop] for (int y = 0; y < 8; y++) {
+    [branch] if (w[y].y != 0) {
+      [loop] for (int x = 0; x < 8; x++) {
+        float q = w[x].x * w[y].y;
+        [branch] if (abs(q) > 0.0005) {
+          sum += tex.SampleLevel(smp, clamp(float2(pos[x].x, pos[y].y), low, high) / size, 0) * q;
+          total += q;
+        }
+      }
+    }
+  }
+  return saturate(sum / total);
+}
+
 float4 ps(V i) : SV_Target {
   float4 c;
   if (mode.x > 0.5) {
     c = float4(tint.rgb, 1);
   } else {
     float2 at = i.l / place.zw * 0.5 + 0.5;
-    c = tex.SampleLevel(smp, uv.xy + at * uv.zw, 0);
+    float2 size, s;
+    tex.GetDimensions(size.x, size.y);
+    s = abs(uv.zw) * size / (2 * place.zw); // points of the source for each pixel here
+    [branch] if (mask2.w > 0.5 && max(s.x, s.y) > 1.02) c = shrink(uv.xy + at * uv.zw, size, max(s, 1));
+    else c = tex.SampleLevel(smp, uv.xy + at * uv.zw, 0);
     if (mode.y > 0.5) c.a = 1;                    // screens and cameras are opaque
     if (mode.z > 0.5) c.rgb /= max(c.a, 0.004);   // web pages come premultiplied
   }
   if (key2.z > 0.5) {
-    // Compare colour only, so shadows on the green screen don't matter.
+    // Compare color only, so shadows on the green screen don't matter.
     float2 k = float2(key.b - dot(key.rgb, float3(0.299, 0.587, 0.114)), key.r - dot(key.rgb, float3(0.299, 0.587, 0.114))) * float2(0.564, 0.713);
     float y = dot(c.rgb, float3(0.299, 0.587, 0.114));
     float2 v = float2(c.b - y, c.r - y) * float2(0.564, 0.713);
@@ -64,7 +106,7 @@ float4 ps(V i) : SV_Target {
     c.rgb = lerp(c.rgb, float3(y, y, y), saturate(1 - d / max(key2.y, 0.001)) * step(0.001, key2.y));
   }
   if (any(adj != float4(0, 1, 1, 0))) {
-    if (adj.w != 0) { // turn the hue around the grey axis
+    if (adj.w != 0) { // turn the hue around the gray axis
       float s, t;
       sincos(adj.w, s, t);
       float3 g = float3(0.57735, 0.57735, 0.57735);

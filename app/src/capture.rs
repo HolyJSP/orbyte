@@ -139,6 +139,10 @@ pub fn covered(me: HWND) -> bool {
     if minimized(me) {
         return true;
     }
+    // Kept on top of everything, so nothing can hide it.
+    if unsafe { GetWindowLongPtrW(me, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0 {
+        return false;
+    }
     unsafe {
         let f = GetForegroundWindow();
         if f.0.is_null() || f == me || !IsWindowVisible(f).as_bool() || IsIconic(f).as_bool() || GetWindowLongPtrW(f, GWL_EXSTYLE) as u32 & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) != 0 {
@@ -177,17 +181,29 @@ pub fn winrt_device(g: &Gpu) -> Result<IDirect3DDevice> {
 }
 
 /// The fastest output's frame rate.
+/// Safe drawing: copy every picture first.
+pub static COPY: AtomicBool = AtomicBool::new(false);
 pub static FPS: AtomicU32 = AtomicU32::new(60);
 
 struct Grab {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     size: SizeInt32,
+    /// The most pictures a second it was last asked for.
+    fps: u32,
     closed: Arc<AtomicBool>,
     /// The newest picture. Windows hands them over in order and drops new ones when nobody takes
     /// the old, so they're taken as they arrive.
     fresh: Arc<Mutex<Option<Direct3D11CaptureFrame>>>,
+    /// The one being drawn from. Windows doesn't touch it until it's handed back.
+    held: Option<Direct3D11CaptureFrame>,
     _item: GraphicsCaptureItem,
+}
+
+/// Twice as often as they're used. A game's pictures come unevenly, and asking for exactly 60 a second can
+/// give fewer than 60.
+fn pace(s: &GraphicsCaptureSession, fps: u32) {
+    let _ = s.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000_000 / fps.max(5) as i64 / 2 });
 }
 
 /// A screen or window being captured.
@@ -195,6 +211,8 @@ pub struct ScreenCapture {
     id: String,
     grab: Option<Grab>,
     tex: Option<(ID3D11Texture2D, Pic)>,
+    /// `tex` is ours, not one of Windows' pictures.
+    copied: bool,
     retry: Instant,
     /// Which version of a web page this is showing.
     made: u64,
@@ -204,7 +222,7 @@ pub struct ScreenCapture {
 
 impl ScreenCapture {
     pub fn new(id: &str) -> Self {
-        ScreenCapture { id: id.into(), grab: None, tex: None, retry: Instant::now(), made: 0, used: Instant::now(), error: None }
+        ScreenCapture { id: id.into(), grab: None, tex: None, copied: false, retry: Instant::now(), made: 0, used: Instant::now(), error: None }
     }
 
     fn open(&self, dev: &IDirect3DDevice) -> Result<Grab> {
@@ -239,7 +257,8 @@ impl ScreenCapture {
             // Newer Windows only: no yellow border, and no more pictures than we can use. A game at
             // 300 fps would otherwise have every single frame copied.
             let _ = session.SetIsBorderRequired(false);
-            let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000_000 / FPS.load(Relaxed).max(15) as i64 / 2 });
+            let fps = FPS.load(Relaxed);
+            pace(&session, fps);
             let closed = Arc::new(AtomicBool::new(false));
             let c = closed.clone();
             item.Closed(&windows::Foundation::TypedEventHandler::new(move |_, _| {
@@ -247,7 +266,7 @@ impl ScreenCapture {
                 Ok(())
             }))?;
             session.StartCapture()?;
-            Ok(Grab { pool, session, size, closed, fresh, _item: item })
+            Ok(Grab { pool, session, size, fps, closed, fresh, held: None, _item: item })
         }
     }
 
@@ -264,7 +283,8 @@ impl ScreenCapture {
             self.retry = Instant::now() + Duration::from_secs(1);
             match self.open(dev) {
                 Ok(x) => (self.grab, self.error) = (Some(x), None),
-                Err(e) => self.error = Some(e.message()),
+                // Not there anymore, so its last picture goes too.
+                Err(e) => (self.error, self.tex) = (Some(e.message()), None),
             }
         }
         if self.grab.is_some() {
@@ -278,6 +298,11 @@ impl ScreenCapture {
 
     fn update(&mut self, g: &Gpu, dev: &IDirect3DDevice) -> Result<()> {
         let x = self.grab.as_mut().unwrap();
+        let fps = FPS.load(Relaxed);
+        if x.fps != fps {
+            x.fps = fps;
+            pace(&x.session, fps);
+        }
         let Some(f) = x.fresh.lock().unwrap().take() else { return Ok(()) };
         let size = f.ContentSize()?;
         let a: IDirect3DDxgiInterfaceAccess = f.Surface()?.cast()?;
@@ -287,20 +312,38 @@ impl ScreenCapture {
         let mut real = D3D11_TEXTURE2D_DESC::default();
         unsafe { src.GetDesc(&mut real) };
         let (w, h) = orbyte_core::cover::part((size.Width, size.Height), (real.Width, real.Height));
-        if self.tex.as_ref().is_none_or(|t| (t.1.w, t.1.h) != (w, h)) {
-            let t = g.texture(w, h, D3D11_BIND_SHADER_RESOURCE.0 as u32, None)?;
-            let web = self.id.starts_with("web:");
-            let mut p = g.pic(&t, w, h, !web)?;
+        let web = self.id.starts_with("web:");
+        let direct = !COPY.load(Relaxed) && (w, h) == (real.Width, real.Height) && real.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0;
+        let made = if direct { g.pic(&src, w, h, !web).ok() } else { None };
+        let mut keep = None;
+        if let Some(mut p) = made {
+            // Draw straight from Windows' picture. A copy would move the whole screen again for nothing.
             p.premul = web;
-            self.tex = Some((t, p));
+            self.tex = Some((src, p));
+            self.copied = false;
+            keep = Some(f.clone());
+        } else {
+            if !self.copied || self.tex.as_ref().is_none_or(|t| (t.1.w, t.1.h) != (w, h)) {
+                let t = g.texture(w, h, D3D11_BIND_SHADER_RESOURCE.0 as u32, None)?;
+                let mut p = g.pic(&t, w, h, !web)?;
+                p.premul = web;
+                self.tex = Some((t, p));
+                self.copied = true;
+            }
+            let part = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+            unsafe { g.ctx.CopySubresourceRegion(&self.tex.as_ref().unwrap().0, 0, 0, 0, 0, &src, 0, Some(&part)) };
         }
-        let part = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
-        unsafe { g.ctx.CopySubresourceRegion(&self.tex.as_ref().unwrap().0, 0, 0, 0, 0, &src, 0, Some(&part)) };
         g.changed();
         if !self.id.starts_with("web:") {
             crate::bell::TAKEN.store(f.SystemRelativeTime().map_or(0, |t| t.Duration), Relaxed);
         }
-        f.Close()?;
+        let direct = keep.is_some();
+        if let Some(old) = std::mem::replace(&mut x.held, keep) {
+            let _ = old.Close();
+        }
+        if !direct {
+            f.Close()?;
+        }
         if size != x.size && size.Width > 0 && size.Height > 0 {
             x.size = size;
             // One that arrived meanwhile is from before the change. Its buffer goes away now.
@@ -313,11 +356,11 @@ impl ScreenCapture {
         Ok(())
     }
 
-    /// Not in any scene on screen right now: stop copying pictures until it is.
+    /// Nobody can see it right now: stop copying pictures until someone can. The last picture stays, so
+    /// a scene that comes back never starts black.
     pub fn rest(&mut self) {
         if self.grab.is_some() && self.used.elapsed() > Duration::from_secs(5) {
             self.close();
-            self.tex = None;
             self.retry = Instant::now();
         }
     }
@@ -326,6 +369,9 @@ impl ScreenCapture {
         if let Some(x) = self.grab.take() {
             let _ = x.session.Close();
             let _ = x.pool.Close();
+            if let Some(f) = x.held {
+                let _ = f.Close();
+            }
             if let Some(f) = x.fresh.lock().unwrap().take() {
                 let _ = f.Close();
             }
@@ -439,20 +485,26 @@ pub struct Camera {
     stop: Arc<AtomicBool>,
     pub error: Arc<Mutex<Option<String>>>,
     tex: Option<(ID3D11Texture2D, Pic)>,
+    /// Shown this much later, to match a slower sound. Pictures wait here, oldest first, and `spare` is used again.
+    late: Duration,
+    line: std::collections::VecDeque<(Instant, ID3D11Texture2D, Pic)>,
+    spare: Vec<(ID3D11Texture2D, Pic)>,
+    /// The most pixels high it's shown anywhere, and how many pictures a second are used.
+    need: Arc<[AtomicU32; 2]>,
 }
 
 impl Camera {
-    pub fn new(id: &str, g: &Gpu) -> Camera {
+    pub fn new(id: &str, g: &Gpu, need: (u32, u32)) -> Camera {
         let mut mgr = Mgr(g.mgr.clone());
-        let c = Camera { shot: Default::default(), stop: Default::default(), error: Default::default(), tex: None };
-        let (id, shot, stop, error) = (id.trim_start_matches("cam:").to_string(), c.shot.clone(), c.stop.clone(), c.error.clone());
+        let c = Camera { shot: Default::default(), stop: Default::default(), error: Default::default(), tex: None, late: Duration::ZERO, line: Default::default(), spare: vec![], need: Arc::new([AtomicU32::new(need.0), AtomicU32::new(need.1)]) };
+        let (id, shot, stop, error, need) = (id.trim_start_matches("cam:").to_string(), c.shot.clone(), c.stop.clone(), c.error.clone(), c.need.clone());
         std::thread::spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
             while !stop.load(Relaxed) {
                 let _ = &mgr;
-                if let Err(e) = read_camera(&id, mgr.0.as_ref(), &shot, &stop, &error) {
+                if let Err(e) = read_camera(&id, mgr.0.as_ref(), &shot, &stop, &error, &need) {
                     mgr.0 = None; // next time without the graphics card's help
                     *error.lock().unwrap() = Some(e.message());
                 }
@@ -461,8 +513,34 @@ impl Camera {
         });
         c
     }
+    /// It may be shown bigger or smaller now.
+    pub fn need(&self, h: u32, fps: u32) {
+        self.need[0].store(h, Relaxed);
+        self.need[1].store(fps, Relaxed);
+    }
+    pub fn delay(&mut self, ms: u64) {
+        self.late = Duration::from_millis(ms.min(500));
+    }
     pub fn poll(&mut self, g: &Gpu) -> Option<Pic> {
-        show(&self.shot, &mut self.tex, g)
+        if self.late.is_zero() {
+            (self.line, self.spare) = Default::default(); // gives the memory back
+            return show(&self.shot, &mut self.tex, g);
+        }
+        let mut new = None;
+        if self.shot.lock().unwrap().is_some() {
+            new = self.spare.pop();
+            show(&self.shot, &mut new, g);
+        }
+        if let Some((t, p)) = new {
+            self.line.push_back((Instant::now(), t, p));
+        }
+        while self.line.front().is_some_and(|f| f.0.elapsed() >= self.late) {
+            let (_, t, p) = self.line.pop_front().unwrap();
+            let old = self.tex.replace((t, p));
+            self.spare.extend(old.filter(|o| self.spare.len() < 2 && self.tex.as_ref().is_some_and(|n| (n.1.w, n.1.h) == (o.1.w, o.1.h))));
+            g.changed();
+        }
+        self.tex.as_ref().map(|t| t.1.clone())
     }
 }
 impl Drop for Camera {
@@ -496,7 +574,7 @@ pub fn picture_type(card: bool) -> Result<IMFMediaType> {
 pub struct Mgr(pub Option<IMFDXGIDeviceManager>);
 unsafe impl Send for Mgr {}
 
-fn read_camera(id: &str, mgr: Option<&IMFDXGIDeviceManager>, shot: &Mutex<Option<Shot>>, stop: &AtomicBool, error: &Mutex<Option<String>>) -> Result<()> {
+fn read_camera(id: &str, mgr: Option<&IMFDXGIDeviceManager>, shot: &Mutex<Option<Shot>>, stop: &AtomicBool, error: &Mutex<Option<String>>, need: &[AtomicU32; 2]) -> Result<()> {
     unsafe {
         let cam = camera_list().into_iter().find(|c| c.0 == id).ok_or_else(|| windows::core::Error::new(E_FAIL, "That camera isn't plugged in"))?;
         let src: IMFMediaSource = cam.2.ActivateObject()?;
@@ -504,26 +582,22 @@ fn read_camera(id: &str, mgr: Option<&IMFDXGIDeviceManager>, shot: &Mutex<Option
         set.SetUINT32(&MF_LOW_LATENCY, 1)?; // don't save up pictures before handing them over
         let r = MFCreateSourceReaderFromMediaSource(&src, &set)?;
         let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-        // Best native mode: closest to 1080p, then the highest frame rate, then the one that's
-        // quickest to unpack. A camera's H.264 needs several pictures before it shows the first.
-        let (mut best, mut top) = (None, (i64::MIN, 0, 0));
+        // Big enough for how it's shown, and no bigger. A small camera box doesn't need 1080p.
+        let (mut types, mut modes) = (vec![], vec![]);
         for i in 0.. {
             let Ok(t) = r.GetNativeMediaType(video, i) else { break };
             let (s, f) = (t.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0), t.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(1));
-            let (h, fps) = ((s & 0xffff_ffff) as i64, (f >> 32) / (f & 0xffff_ffff).max(1));
-            if fps < 24 {
-                continue;
-            }
             let kind = t.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default();
             let quick = if kind == MFVideoFormat_NV12 || kind == MFVideoFormat_YUY2 { 2 } else if kind == MFVideoFormat_MJPG { 1 } else { 0 };
-            let score = (-(h - 1080).abs(), fps.min(60), quick);
-            if score > top {
-                (best, top) = (Some(t), score);
-            }
+            modes.push(orbyte_core::lean::Mode { w: (s >> 32) as u32, h: s as u32, fps: ((f >> 32) as f64 / (f & 0xffff_ffff).max(1) as f64).round() as u32, quick });
+            types.push(t);
         }
-        if let Some(t) = best {
-            let _ = r.SetCurrentMediaType(video, None, &t);
+        let pick = || orbyte_core::lean::camera(&modes, need[0].load(Relaxed), need[1].load(Relaxed));
+        let mine = pick();
+        if let Some(i) = mine {
+            let _ = r.SetCurrentMediaType(video, None, &types[i]);
         }
+        let (mut looked, mut small) = (Instant::now(), 0);
         r.SetCurrentMediaType(video, None, &picture_type(mgr.is_some())?)?;
         let size = || -> Result<(u32, u32, i32)> {
             let t = r.GetCurrentMediaType(video)?;
@@ -540,6 +614,15 @@ fn read_camera(id: &str, mgr: Option<&IMFDXGIDeviceManager>, shot: &Mutex<Option
             }
             if flags & (MF_SOURCE_READERF_ERROR.0 | MF_SOURCE_READERF_ENDOFSTREAM.0) as u32 != 0 {
                 return Err(windows::core::Error::new(E_FAIL, "The camera stopped"));
+            }
+            // Made bigger, and it stayed that way: start it again with a sharper picture. Smaller waits for next time.
+            if looked.elapsed() > Duration::from_secs(1) {
+                looked = Instant::now();
+                let more = pick().zip(mine).is_some_and(|(a, b)| modes[a].h > modes[b].h);
+                small = if more { small + 1 } else { 0 };
+                if small >= 2 {
+                    break;
+                }
             }
             let Some(s) = s else { continue };
             if let Some(x) = Shot::new(s, w, h, stride)? {

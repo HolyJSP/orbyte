@@ -1,6 +1,6 @@
 //! Live updates from the sites: who followed, subscribed, cheered, raided or tipped, and chat from
-//! Kick and YouTube. (Twitch chat is read by the interface.) Everything becomes one of three JSON
-//! messages: `activity`, `line` (a chat message) or `link` (is this connection working).
+//! the sites. Everything becomes a JSON message: `activity`, `line` (a chat message), `unline` or `clear`
+//! (messages taken away), `room` (Twitch chat's modes) or `link` (is this connection working).
 use crate::rtmp::client::tls_config;
 use crate::twitch::Twitch;
 use futures_util::{SinkExt, StreamExt};
@@ -72,6 +72,91 @@ impl Retry {
     }
 }
 
+// ── Twitch chat: public, so it needs no sign-in to read ──
+
+pub const TWITCH_CHAT: &str = "wss://irc-ws.chat.twitch.tv:443";
+
+/// One line from Twitch's chat server, as a message for the page. None for everything else it says.
+pub fn chat_line(l: &str) -> Option<Value> {
+    let (tags, rest) = match l.strip_prefix('@') {
+        Some(l) => l.split_once(' ')?,
+        None => ("", l),
+    };
+    let (from, rest) = match rest.strip_prefix(':') {
+        Some(l) => l.split_once(' ')?,
+        None => ("", rest),
+    };
+    let (kind, rest) = rest.split_once(' ')?;
+    if !rest.starts_with('#') {
+        return None;
+    }
+    let text = rest.split_once(" :").map(|x| x.1);
+    let tag = |k: &str| tags.split(';').find_map(|t| t.split_once('=').filter(|t| t.0 == k)).map_or("", |t| t.1);
+    match kind {
+        "PRIVMSG" => {
+            let text = text?;
+            // "/me" messages come wrapped.
+            let text = text.strip_prefix("\u{1}ACTION ").unwrap_or(text);
+            let text = text.strip_suffix('\u{1}').unwrap_or(text);
+            let b = tag("badges");
+            let mod_ = b.contains("broadcaster") || b.contains("moderator");
+            // Subscriber badges say which picture to show; how many months it really is comes separately.
+            let info = tag("badge-info");
+            let months = ["subscriber/", "founder/"].iter().find_map(|k| info.split_once(k)).map(|x| x.1.chars().take_while(|c| c.is_ascii_digit()).collect::<String>()).filter(|m| !m.is_empty());
+            let bd: Vec<Value> = b.split(',').filter(|x| !x.is_empty()).map(|x| {
+                let (k, n) = x.split_once('/').unwrap_or((x, ""));
+                json!([k, n, if k.contains("subscriber") || k.contains("founder") { months.as_deref().unwrap_or("") } else { "" }])
+            }).collect();
+            let who = if tag("display-name").is_empty() { from.split('!').next().unwrap_or("") } else { tag("display-name") };
+            let rank = if mod_ { 3 } else if b.contains("vip") { 2 } else if tag("subscriber") == "1" { 1 } else { 0 };
+            let mut v = json!({ "t": "line", "site": "twitch", "who": who, "text": text, "id": tag("id"), "uid": tag("user-id"), "em": tag("emotes"), "bd": bd, "color": tag("color"), "first": tag("first-msg") == "1", "safe": mod_, "rank": rank });
+            if let Ok(at) = tag("tmi-sent-ts").parse::<u64>() {
+                v["at"] = json!(at);
+            }
+            Some(v)
+        }
+        "CLEARMSG" => Some(json!({ "t": "clear", "id": tag("target-msg-id") })),
+        "CLEARCHAT" => (!tag("target-user-id").is_empty()).then(|| json!({ "t": "clear", "uid": tag("target-user-id") })),
+        "ROOMSTATE" => {
+            let t: serde_json::Map<String, Value> = tags.split(';').filter_map(|t| t.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect();
+            Some(json!({ "t": "room", "tags": t }))
+        }
+        _ => None,
+    }
+}
+
+/// Reads a channel's chat for as long as it's let.
+pub async fn twitch_chat(channel: String, url: &str, out: Out) {
+    let mut retry = Retry(1);
+    loop {
+        if let Ok(mut w) = open(url).await {
+            let nick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.subsec_nanos() % 80_000) + 10_000;
+            for l in ["CAP REQ :twitch.tv/tags twitch.tv/commands".to_string(), format!("NICK justinfan{nick}"), format!("JOIN #{}", channel.to_lowercase())] {
+                if w.send(Message::text(l)).await.is_err() {
+                    break;
+                }
+            }
+            // Twitch asks if we're still here every five minutes or so.
+            while let Ok(Some(Ok(m))) = timeout(Duration::from_secs(420), w.next()).await {
+                let t = match m {
+                    Message::Text(t) => t,
+                    Message::Close(_) => break,
+                    _ => continue,
+                };
+                retry.0 = 1;
+                for l in t.split("\r\n") {
+                    if l.starts_with("PING") {
+                        let _ = w.send(Message::text("PONG :tmi.twitch.tv")).await;
+                    } else if let Some(v) = chat_line(l) {
+                        out(v);
+                    }
+                }
+            }
+        }
+        retry.wait().await;
+    }
+}
+
 // ── Twitch ──
 
 /// (kind, version, which person the condition names)
@@ -108,7 +193,7 @@ pub fn twitch_event(kind: &str, e: &Value) -> Option<Value> {
     Some(a)
 }
 
-/// Runs until cancelled. `save` keeps a renewed sign-in.
+/// Runs until canceled. `save` keeps a renewed sign-in.
 pub async fn twitch(who: Arc<Mutex<Option<Twitch>>>, url: &str, save: impl Fn(&Twitch), out: Out) {
     let (mut retry, mut seen) = (Retry(2), VecDeque::<String>::new());
     let (mut to, mut carried): (String, Option<Ws>) = (url.into(), None);
@@ -301,6 +386,25 @@ pub fn kick_room(text: &str) -> Option<u64> {
     r.trim_start_matches([':', ' ']).chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
 }
 
+/// The channel's own sub badges in the page Kick shows: months to picture, shortest first. Only
+/// pictures from Kick's own address count.
+pub fn kick_subs(page: &str) -> Vec<(u32, String)> {
+    let Some(at) = page.find("\"subscriber_badges\"") else { return vec![] };
+    let Some(open) = page[at..].find('[') else { return vec![] };
+    // The list is read by itself, so anything copied around it doesn't matter.
+    let list = serde_json::Deserializer::from_str(&page[at + open..]).into_iter::<Value>().next().and_then(|v| v.ok()).unwrap_or_default();
+    let mut o: Vec<(u32, String)> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| Some((b["months"].as_u64()?.min(1200) as u32, b["badge_image"]["src"].as_str()?.to_string())))
+        .filter(|(_, u)| u.starts_with("https://files.kick.com/") && u.len() < 300)
+        .take(100)
+        .collect();
+    o.sort();
+    o
+}
+
 /// Kick's badges as (name, how many): months for a subscriber, gifts for a gifter.
 fn kick_badges(v: &Value) -> Vec<Value> {
     v.as_array().into_iter().flatten().filter(|b| !s(b, "type").is_empty()).take(6).map(|b| json!([s(b, "type"), b["count"].as_u64().map(|n| n.to_string()).unwrap_or_default()])).collect()
@@ -454,7 +558,7 @@ impl YouTube {
         Ok(v["items"].as_array().into_iter().flatten().find_map(|i| i["liveStreamingDetails"]["activeLiveChatId"].as_str().map(String::from)))
     }
 
-    /// Runs until cancelled. Only asks YouTube anything while `live` is set, to save the key's
+    /// Runs until canceled. Only asks YouTube anything while `live` is set, to save the key's
     /// daily allowance (each look at chat costs 5 of 10,000).
     pub async fn run(self, live: Arc<AtomicBool>, out: Out) {
         loop {
@@ -529,6 +633,10 @@ mod tests {
         assert_eq!(kick_room(r#"{"id":1,"chatroom":{"id":777,"channel_id":1}}"#), Some(777));
         assert_eq!(kick_room(r#"junk "chatroom": {"id": 88, "x"#), Some(88));
         assert_eq!(kick_room("https://kick.com/me"), None);
+        let page = r#"copied {"id":1,"subscriber_badges":[{"id":9,"months":6,"badge_image":{"srcset":"","src":"https://files.kick.com/channel_subscriber_badges/9/original"}},{"months":1,"badge_image":{"src":"https://files.kick.com/channel_subscriber_badges/8/original"}},{"months":3,"badge_image":{"src":"https://evil.example/x"}},{"months":2}],"chatroom":{"id":777}} text"#;
+        let b = kick_subs(page);
+        assert_eq!((b.len(), b[0].0, b[1].0, kick_room(page)), (2, 1, 6, Some(777)));
+        assert!(b[1].1.ends_with("/9/original") && kick_subs("12345").is_empty() && kick_subs(r#""subscriber_badges":[{"#).is_empty());
         let y = youtube_item(&json!({ "id": "1", "snippet": { "type": "superChatEvent", "superChatDetails": { "amountMicros": "10000000", "currency": "USD", "amountDisplayString": "$10.00", "userComment": "wow" } }, "authorDetails": { "displayName": "Tom" } }));
         assert_eq!((s(&y[0], "money"), s(&y[0], "who")), ("$10.00", "Tom"));
         assert_eq!((y[0]["amount"].as_f64(), s(&y[0], "cur")), (Some(10.0), "USD"));
@@ -540,6 +648,42 @@ mod tests {
         (Arc::new(move |x| w.lock().unwrap().push(x)), v)
     }
 
+    #[test]
+    fn reads_twitch_chat() {
+        let l = chat_line("@badge-info=subscriber/14;badges=moderator/1,subscriber/12;color=#FF0000;display-name=NightOwl;emotes=25:0-4;first-msg=0;id=abc;subscriber=1;tmi-sent-ts=1700000000123;user-id=42 :nightowl!n@n.tmi.twitch.tv PRIVMSG #jsp :Kappa hi : there").unwrap();
+        assert_eq!((&l["who"], &l["text"], &l["rank"], &l["safe"], &l["at"]), (&json!("NightOwl"), &json!("Kappa hi : there"), &json!(3), &json!(true), &json!(1700000000123u64)));
+        assert_eq!(l["bd"], json!([["moderator", "1", ""], ["subscriber", "12", "14"]]));
+        let l = chat_line("@badges=;display-name=;id=x;user-id=7 :bob!b@b PRIVMSG #jsp :\u{1}ACTION waves\u{1}").unwrap();
+        assert_eq!((&l["who"], &l["text"], &l["rank"]), (&json!("bob"), &json!("waves"), &json!(0)));
+        assert_eq!(chat_line("@login=bob;target-msg-id=x :tmi.twitch.tv CLEARMSG #jsp :bad").unwrap(), json!({ "t": "clear", "id": "x" }));
+        assert_eq!(chat_line("@ban-duration=600;target-user-id=7 :tmi.twitch.tv CLEARCHAT #jsp :bob").unwrap(), json!({ "t": "clear", "uid": "7" }));
+        assert_eq!(chat_line("@room-id=9;slow=30 :tmi.twitch.tv ROOMSTATE #jsp").unwrap()["tags"]["slow"], "30");
+        for l in [":tmi.twitch.tv CLEARCHAT #jsp", ":tmi.twitch.tv 001 justinfan1 :Welcome, GLHF!", "PING :tmi.twitch.tv", "", "@a"] {
+            assert_eq!(chat_line(l), None, "{l}");
+        }
+    }
+    #[tokio::test]
+    async fn chat_comes_back_after_a_dropout() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            for i in 0..2 {
+                let (c, _) = l.accept().await.unwrap();
+                let mut w = tokio_tungstenite::accept_async(c).await.unwrap();
+                for want in ["CAP", "NICK justinfan", "JOIN #jsp"] {
+                    assert!(w.next().await.unwrap().unwrap().to_text().unwrap().starts_with(want));
+                }
+                w.send(Message::text(format!("PING :x\r\n@id={i} :bob!b@b PRIVMSG #jsp :hi\r\n"))).await.unwrap();
+                assert_eq!(w.next().await.unwrap().unwrap().to_text().unwrap(), "PONG :tmi.twitch.tv");
+            }
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let job = tokio::spawn(async move { twitch_chat("JSP".into(), &url, Arc::new(move |v| drop(tx.send(v)))).await });
+        for i in ["0", "1"] {
+            assert_eq!(timeout(Duration::from_secs(8), rx.recv()).await.unwrap().unwrap()["id"], i);
+        }
+        job.abort();
+    }
     /// A pretend Twitch: subscriptions over HTTP, events over a WebSocket, and a move to a new session.
     #[tokio::test]
     async fn follows_twitch_through_a_reconnect() {

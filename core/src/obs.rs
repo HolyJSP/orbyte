@@ -12,7 +12,7 @@ fn f(v: &Value, or: f64) -> f64 {
 fn r1(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
-/// OBS stores colours as ABGR.
+/// OBS stores colors as ABGR.
 fn hex(v: &Value) -> Option<String> {
     v.as_u64().map(|c| format!("#{:02x}{:02x}{:02x}", c & 255, c >> 8 & 255, c >> 16 & 255))
 }
@@ -142,7 +142,7 @@ fn place(it: &Value, own: Option<(f64, f64)>, canvas: (f64, f64)) -> [f64; 4] {
     if w < 2.0 || h < 2.0 {
         (w, h) = canvas;
     }
-    // Alignment bits: 1 left, 2 right, 4 top, 8 bottom, none is centre.
+    // Alignment bits: 1 left, 2 right, 4 top, 8 bottom, none is center.
     let a = it["align"].as_u64().unwrap_or(5);
     // From the point OBS holds it by to its middle, flipped and turned the way OBS does around that point.
     let flip = |k: &str| if f(&it["bounds_type"], 0.0) == 0.0 && f(&it["scale"][k], 1.0) < 0.0 { -1.0 } else { 1.0 };

@@ -29,6 +29,9 @@ use windows_numerics::Vector2;
 const OVERLAY: &str = include_str!("overlay.html");
 const LOTTIE: &str = include_str!("../../ui/lottie_light.min.js");
 
+/// How long a page is out of every scene before it sleeps.
+const NAP: Duration = Duration::from_secs(60);
+
 /// Pages ready to capture, by source id. The number changes when a page is reopened.
 static ITEMS: LazyLock<Mutex<HashMap<String, (u64, GraphicsCaptureItem)>>> = LazyLock::new(Default::default);
 /// Where to send messages from the video thread, and the pages it last asked for.
@@ -110,6 +113,12 @@ struct Slot {
     page: Page,
     no: u64,
     open: Option<Open>,
+    /// Out of every scene since then.
+    away: Option<Instant>,
+    /// Its scripts are stopped too.
+    asleep: bool,
+    /// It has played sound, so it may be an alert that should be heard in any scene.
+    loud: bool,
 }
 struct Pages {
     env: Option<ICoreWebView2Environment3>,
@@ -151,14 +160,25 @@ fn run(rx: Receiver<Msg>, log: Logger) -> Result<()> {
                     }
                     Msg::Reload(id) => {
                         for v in views(&all, |s| s.page.id == id) {
+                            stir(&all, &id);
+                            wake(&v);
                             let _ = v.Reload();
                         }
                     }
                     Msg::Show(ids) => {
                         // Collected first: WebView2 may call back into us while it switches.
-                        let list: Vec<_> = all.borrow().slots.iter().filter_map(|(id, s)| s.open.as_ref().map(|o| (o.ctl.clone(), ids.contains(id)))).collect();
-                        for (ctl, on) in list {
+                        let mut list = vec![];
+                        for (id, s) in all.borrow_mut().slots.iter_mut() {
+                            let on = ids.contains(id);
+                            s.away = if on { None } else { s.away.or(Some(Instant::now())) };
+                            let woke = on && std::mem::take(&mut s.asleep);
+                            list.extend(s.open.as_ref().map(|o| (o.ctl.clone(), woke.then(|| o.view.clone()), on)));
+                        }
+                        for (ctl, woke, on) in list {
                             let _ = ctl.SetIsVisible(on);
+                            if let Some(v) = woke {
+                                wake(&v);
+                            }
                         }
                         *SHOWN.lock().unwrap() = Some(ids);
                     }
@@ -171,6 +191,7 @@ fn run(rx: Receiver<Msg>, log: Logger) -> Result<()> {
             if looked.elapsed() > Duration::from_secs(2) {
                 looked = Instant::now();
                 reload_edited(&all);
+                nap(&all);
             }
         }
     }
@@ -194,11 +215,61 @@ fn reload_edited(all: &All) {
     for s in all.borrow_mut().slots.values_mut() {
         let Some(now) = file_of(&s.page).and_then(|f| webdock::edited(&f)) else { continue };
         if s.edited.replace(now) != Some(now) {
+            s.asleep = false;
+            s.away = s.away.map(|_| Instant::now());
             list.extend(s.open.as_ref().map(|o| o.view.clone()));
         }
     }
     for v in list {
+        wake(&v);
         let _ = unsafe { v.Reload() };
+    }
+}
+
+/// Lets a page run again. Showing a page wakes it too, but only once Windows gets to it.
+fn wake(v: &ICoreWebView2) {
+    unsafe {
+        if let Ok(v) = v.cast::<ICoreWebView2_19>() {
+            let _ = v.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+        }
+        if let Ok(v) = v.cast::<ICoreWebView2_3>() {
+            let _ = v.Resume();
+        }
+    }
+}
+/// Starts a page's wait again.
+fn stir(all: &All, id: &str) {
+    if let Some(s) = all.borrow_mut().slots.get_mut(id) {
+        (s.asleep, s.away) = (false, s.away.map(|_| Instant::now()));
+    }
+}
+/// Pages that have been out of every scene for a while stop completely: no scripts, no timers, less memory.
+/// They carry on where they were when their scene comes back.
+fn nap(all: &All) {
+    // A copy, because asking a page something may call back into us.
+    let list: Vec<_> = all.borrow().slots.iter().filter(|(_, s)| !s.asleep && !s.loud).filter_map(|(id, s)| s.open.as_ref().map(|o| (id.clone(), s.no, o.view.clone(), s.away.is_some_and(|t| t.elapsed() > NAP) && s.page.may_sleep()))).collect();
+    for (id, no, v, now) in list {
+        let mut on = false.into();
+        if let Ok(v) = v.cast::<ICoreWebView2_8>() {
+            let _ = unsafe { v.IsDocumentPlayingAudio(&mut on) };
+        }
+        let loud: bool = on.as_bool();
+        if loud || now {
+            let mut a = all.borrow_mut();
+            let Some(s) = a.slots.get_mut(&id).filter(|s| s.no == no) else { continue };
+            (s.loud, s.asleep) = (loud, !loud);
+        }
+        if loud || !now {
+            continue;
+        }
+        unsafe {
+            if let Ok(v) = v.cast::<ICoreWebView2_19>() {
+                let _ = v.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            }
+            if let Ok(v) = v.cast::<ICoreWebView2_3>() {
+                let _ = v.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(()))));
+            }
+        }
     }
 }
 
@@ -224,7 +295,7 @@ fn sync(all: &All, want: Vec<Page>) {
         if !a.slots.contains_key(&p.id) {
             let no = MADE.fetch_add(1, Relaxed);
             add.push((p.id.clone(), no));
-            a.slots.insert(p.id.clone(), Slot { edited: file_of(&p).and_then(|f| webdock::edited(&f)), page: p, no, open: None });
+            a.slots.insert(p.id.clone(), Slot { edited: file_of(&p).and_then(|f| webdock::edited(&f)), page: p, no, open: None, away: None, asleep: false, loud: false });
         }
     }
     if add.is_empty() {
@@ -247,8 +318,9 @@ fn environment(all: &All) -> Result<()> {
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Orbyte").join("pages");
     let opt = CoreWebView2EnvironmentOptions::default();
     unsafe {
+        // Overlays from the same website share one process, which halves their memory.
         // Alerts must play sound without a click, and keep running while nobody looks at them.
-        opt.set_additional_browser_arguments("--autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding".into());
+        opt.set_additional_browser_arguments("--autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --process-per-site".into());
         let a = all.clone();
         let done = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |r, env| {
             let env = r.and_then(|_| env.ok_or_else(windows::core::Error::empty)).and_then(|e| e.cast::<ICoreWebView2Environment3>());
@@ -296,6 +368,7 @@ fn create(all: &All, id: String, no: u64) {
                     let _ = unsafe { o.ctl.SetIsVisible(false) };
                 }
                 if let Some(s) = a.borrow_mut().slots.get_mut(&id) {
+                    s.away = away.then(Instant::now);
                     s.open = Some(o);
                 }
             }

@@ -231,7 +231,7 @@ async fn notices_a_slow_upload() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(4096);
     tokio::spawn(orbyte_core::rtmp::server::serve(back, orbyte_core::rtmp::server::IngestCtx { stream_key: std::sync::Arc::new(std::sync::Mutex::new("k".into())), active: Default::default(), tx, log: std::sync::Arc::new(|_| {}) }));
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    // a link that passes about 2 Mbps upwards
+    // a link that passes about 2 Mbps upward
     tokio::spawn(async move {
         let (mut ar, mut aw) = front.accept().await.unwrap().0.into_split();
         let (mut br, mut bw) = tokio::net::TcpStream::connect(inner).await.unwrap().into_split();
@@ -558,7 +558,9 @@ async fn marks_follow_the_delay() {
     live.set_delay(0, "Rewind");
     assert_eq!(gone.await.unwrap(), None);
     till(10_500).await;
-    near(live.mark().await.unwrap().unwrap(), 10_500);
+    // Video starts again at a keyframe, and those are half a second apart here.
+    let at = live.mark().await.unwrap().unwrap();
+    assert!(at.abs_diff(10_500) < 600, "{at} should be about 10500");
 
     // Marked right as the stream ends.
     feed.await.unwrap();

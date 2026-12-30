@@ -123,7 +123,7 @@ impl YouTube {
             match v["error"].as_str().unwrap_or("") {
                 "authorization_pending" => {}
                 "slow_down" => every += 5,
-                "access_denied" => return Err("Sign-in was cancelled".into()),
+                "access_denied" => return Err("Sign-in was canceled".into()),
                 "invalid_client" => return Err("Google didn't accept that Client secret".into()),
                 _ => return Err(format!("Sign-in failed: {}", why(&v))),
             }
@@ -258,6 +258,11 @@ impl YouTube {
         }
         Ok(o)
     }
+    /// A pass for one upload, so the sign-in isn't held up while a long file goes out.
+    pub async fn pass(&mut self) -> Result<Upload, String> {
+        self.renew().await?;
+        Ok(Upload { http: self.http.clone(), pass: self.login.access.clone(), to: self.api.replace("/youtube/v3", "/upload/youtube/v3") })
+    }
     pub async fn say(&mut self, text: &str) -> Result<(), String> {
         let id = match self.chat.clone() {
             Some(c) => c,
@@ -266,6 +271,97 @@ impl YouTube {
         let text: String = text.chars().take(200).collect();
         let b = json!({ "snippet": { "liveChatId": id, "type": "textMessageEvent", "textMessageDetails": { "messageText": text } } });
         self.call(Method::POST, "/liveChat/messages", &[("part", "snippet")], Some(b)).await.map(drop)
+    }
+}
+
+/// Sends one video to YouTube, in pieces, so a short dropout doesn't start it over.
+pub struct Upload {
+    http: reqwest::Client,
+    pass: String,
+    to: String,
+}
+/// YouTube takes pieces in steps of 256 KB.
+const PIECE: usize = 32 * 256 * 1024;
+
+impl Upload {
+    /// `told` hears how much has gone out, 0 to 1, and says whether to go on. Returns the video's id
+    /// and who YouTube says can see it.
+    pub async fn send(&self, file: &std::path::Path, title: &str, about: &str, privacy: &str, told: impl Fn(f64) -> bool) -> Result<(String, String), String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let lost = |_| "Couldn't reach YouTube. Check your internet and try again.".to_string();
+        let gone = |_| "That clip isn't there anymore".to_string();
+        let mut f = std::fs::File::open(file).map_err(gone)?;
+        let len = f.metadata().map_err(gone)?.len();
+        if len == 0 {
+            return Err("That clip is empty".into());
+        }
+        let clean = |s: &str, n: usize| s.chars().filter(|c| !"<>".contains(*c)).take(n).collect::<String>();
+        let title = clean(title, 100);
+        let title = if title.trim().is_empty() { "Clip".to_string() } else { title };
+        let privacy = if ["public", "unlisted", "private"].contains(&privacy) { privacy } else { "private" };
+        let r = self
+            .http
+            .post(format!("{}/videos", self.to))
+            .query(&[("uploadType", "resumable"), ("part", "snippet,status")])
+            .bearer_auth(&self.pass)
+            .header("X-Upload-Content-Length", len)
+            .header("X-Upload-Content-Type", "video/mp4")
+            .json(&json!({ "snippet": { "title": title, "description": clean(about, 4900), "categoryId": "20" }, "status": { "privacyStatus": privacy, "selfDeclaredMadeForKids": false } }))
+            .send()
+            .await
+            .map_err(lost)?;
+        if !r.status().is_success() {
+            let v: Value = r.json().await.unwrap_or(Value::Null);
+            return Err(match v["error"]["errors"][0]["reason"].as_str().unwrap_or("") {
+                "quotaExceeded" | "dailyLimitExceeded" | "rateLimitExceeded" => "Your Google app is used up for today. It works again tomorrow.".into(),
+                "uploadLimitExceeded" => "YouTube won't take more videos from your channel today".into(),
+                "youtubeSignupRequired" => "That Google account has no YouTube channel yet".into(),
+                _ => format!("YouTube said no: {}", v["error"]["message"].as_str().unwrap_or("no reason given")),
+            });
+        }
+        let to = r.headers().get("location").and_then(|h| h.to_str().ok()).ok_or("YouTube didn't say where to send it")?.to_string();
+        let (mut at, mut fails, mut ask) = (0u64, 0, false);
+        loop {
+            if !told(at as f64 / len.max(1) as f64) {
+                return Err("Upload stopped".into());
+            }
+            let mut b = vec![0; PIECE.min((len - at) as usize)];
+            f.seek(SeekFrom::Start(at)).and_then(|_| f.read_exact(&mut b)).map_err(gone)?;
+            let (n, asking) = (b.len() as u64, ask);
+            // After a problem, first ask how much arrived.
+            let range = if asking { format!("bytes */{len}") } else { format!("bytes {at}-{}/{len}", at + n - 1) };
+            let r = self.http.put(&to).bearer_auth(&self.pass).header("Content-Range", range).body(if asking { vec![] } else { b }).send().await;
+            match r {
+                Ok(r) if r.status().is_success() => {
+                    let v: Value = r.json().await.map_err(lost)?;
+                    told(1.0);
+                    let id = v["id"].as_str().ok_or("YouTube didn't confirm the video")?.to_string();
+                    return Ok((id, v["status"]["privacyStatus"].as_str().unwrap_or(privacy).to_string()));
+                }
+                Ok(r) if r.status().as_u16() == 308 => {
+                    let had = at;
+                    at = r.headers().get("range").and_then(|h| h.to_str().ok()?.rsplit('-').next()?.parse::<u64>().ok()).map_or(0, |b| b + 1).min(len);
+                    ask = false;
+                    if at > had {
+                        fails = 0;
+                    } else if !asking {
+                        fails += 1; // it took nothing
+                        if fails > 6 {
+                            return Err("YouTube is having trouble. Try again later.".into());
+                        }
+                    }
+                }
+                Ok(r) if r.status().is_client_error() => return Err(format!("YouTube stopped the upload ({})", r.status().as_u16())),
+                r => {
+                    ask = true;
+                    fails += 1;
+                    if fails > 6 {
+                        return Err(r.map_or_else(lost, |_| "YouTube is having trouble. Try again later.".into()));
+                    }
+                    tokio::time::sleep(Duration::from_millis(500 << fails)).await;
+                }
+            }
+        }
     }
 }
 
@@ -329,7 +425,7 @@ async fn wait_for_code(l: &TcpListener, path: &str, state: &str) -> Result<Strin
         let _ = s.write_all(format!("HTTP/1.1 {code}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()).as_bytes()).await;
         let _ = s.shutdown().await;
         if good {
-            return get("code").ok_or_else(|| "Sign-in was cancelled".into());
+            return get("code").ok_or_else(|| "Sign-in was canceled".into());
         }
     }
 }
@@ -566,7 +662,7 @@ impl Discord {
     }
     fn no(code: u16, v: &Value) -> String {
         match code {
-            401 | 403 | 404 => "Discord doesn't know that webhook any more. Make a new one and paste its link in Orbyte.".into(),
+            401 | 403 | 404 => "Discord doesn't know that webhook anymore. Make a new one and paste its link in Orbyte.".into(),
             429 => "Discord is asking Orbyte to slow down. Try again in a minute.".into(),
             _ => format!("Discord said no ({code}): {}", v["message"].as_str().unwrap_or("no reason given")),
         }
@@ -664,6 +760,71 @@ mod tests {
         let l = log.lock().unwrap();
         assert!(l[1].starts_with("POST /webhooks/123456789012345678/abcDEF_ghi-jklMNOpqrSTUvwx?wait=true") && l[1].contains("@everyone live"));
         assert!(l[3].contains("\"thread_name\":\"Ranked\""));
+    }
+
+    /// A YouTube that drops the connection in the middle, then says how much it has.
+    #[tokio::test]
+    async fn uploads_carry_on_after_a_dropout() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let (got, asks) = (Arc::new(Mutex::new(Vec::<u8>::new())), Arc::new(Mutex::new(Vec::<String>::new())));
+        let (g, a, u) = (got.clone(), asks.clone(), url.clone());
+        tokio::spawn(async move {
+            let mut puts = 0;
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut b = vec![];
+                let mut c = vec![0; 1 << 16];
+                let (head, mut have) = loop {
+                    let n = s.read(&mut c).await.unwrap_or(0);
+                    b.extend_from_slice(&c[..n]);
+                    if let Some(i) = b.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break (String::from_utf8_lossy(&b[..i]).to_lowercase(), b[i + 4..].to_vec());
+                    }
+                    if n == 0 { break (String::new(), vec![]) }
+                };
+                let get = |k: &str| head.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim().to_string()).unwrap_or_default();
+                let want: usize = get("content-length:").parse().unwrap_or(0);
+                a.lock().unwrap().push(format!("{} {}", head.lines().next().unwrap_or(""), get("content-range:")));
+                let post = head.starts_with("post");
+                puts += !post as u32;
+                // The second piece breaks off after a third of it, of which a part is kept.
+                let stop = if puts == 2 && !post { want / 3 } else { want };
+                while have.len() < stop {
+                    let n = s.read(&mut c).await.unwrap_or(0);
+                    if n == 0 { break }
+                    have.extend_from_slice(&c[..n]);
+                }
+                if stop < want {
+                    g.lock().unwrap().extend_from_slice(&have[..1 << 20]);
+                    continue;
+                }
+                let r = if post {
+                    format!("HTTP/1.1 200 OK\r\nlocation: {u}/up\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                } else {
+                    let mut g = g.lock().unwrap();
+                    g.extend_from_slice(&have);
+                    if g.len() == 20_000_000 {
+                        let b = r#"{"id":"vid1","status":{"privacyStatus":"private"}}"#;
+                        format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len())
+                    } else {
+                        format!("HTTP/1.1 308 Resume Incomplete\r\nrange: bytes=0-{}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", g.len() - 1)
+                    }
+                };
+                let _ = s.write_all(r.as_bytes()).await;
+            }
+        });
+        let data: Vec<u8> = (0..20_000_000u32).map(|i| (i * 7 >> 3) as u8).collect();
+        let p = std::env::temp_dir().join(format!("orbyte-up-{}.mp4", std::process::id()));
+        std::fs::write(&p, &data).unwrap();
+        let u = Upload { http: reqwest::Client::new(), pass: "x".into(), to: url };
+        let r = u.send(&p, "<Best> shot", "", "public", |_| true).await.unwrap();
+        assert_eq!(r, ("vid1".into(), "private".into())); // what YouTube made of it, not what was asked
+        assert!(*got.lock().unwrap() == data);
+        let l = asks.lock().unwrap().clone();
+        assert!(l.iter().any(|x| x.contains("bytes */20000000")), "{l:?}");
+        let e = u.send(&p, "x", "", "public", |_| false).await.unwrap_err();
+        assert_eq!(e, "Upload stopped");
+        let _ = std::fs::remove_file(p);
     }
 
     type Log = Arc<Mutex<Vec<String>>>;

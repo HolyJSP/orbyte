@@ -22,9 +22,11 @@ pub fn run() {
             say(true, "Graphics card", g.name());
             draw(&g, &mut say);
             shapes(&g, &mut say);
-            for hardware in [true, false] {
-                encode(&g, hardware, &mut say);
+            if [0x10de, 0x1002].contains(&g.vendor()) {
+                encode(&g, "Direct encoding", true, true, &mut say);
             }
+            encode(&g, "Graphics card encoder", true, false, &mut say);
+            encode(&g, "Processor encoder", false, false, &mut say);
             screens(&g, &mut say);
             page(&g, &mut say);
             replay(&g, &mut say);
@@ -45,7 +47,7 @@ pub fn run() {
     let apps = audio::list_apps();
     say(true, "Apps with sound", if apps.is_empty() { "none open".into() } else { apps.iter().map(|a| a.name.clone()).collect::<Vec<_>>().join(", ") });
     r.push(String::new());
-    r.push("Test videos are in your Videos\\Orbyte folder. Play them: you should see moving coloured bars.".into());
+    r.push("Test videos are in your Videos\\Orbyte folder. Play them: you should see moving colored bars.".into());
     r.push("If something says FAIL, send this file to support.".into());
     let p = videos().join("Orbyte self-test.txt");
     let _ = std::fs::create_dir_all(videos());
@@ -67,7 +69,7 @@ fn draw(g: &Gpu, say: &mut impl FnMut(bool, &str, String)) {
         Ok(p) => {
             let at = |x: usize| &p[(32 * 64 + x) * 4..][..3];
             let ok = at(10) == [0, 0, 255] && at(50) == [255, 0, 0]; // BGR
-            say(ok, "Drawing", if ok { String::new() } else { format!("wrong colours {:?} {:?}", at(10), at(50)) });
+            say(ok, "Drawing", if ok { String::new() } else { format!("wrong colors {:?} {:?}", at(10), at(50)) });
         }
         Err(e) => say(false, "Drawing", format!("{e:?}")),
     }
@@ -86,24 +88,23 @@ fn shapes(g: &Gpu, say: &mut impl FnMut(bool, &str, String)) {
             let at = |x: usize, y: usize| [p[(y * 108 + x) * 4], p[(y * 108 + x) * 4 + 1], p[(y * 108 + x) * 4 + 2]];
             let got = [at(3, 3), at(54, 4), at(54, 54)];
             let ok = got == [[255, 0, 0], [255, 255, 255], [0, 0, 255]];
-            say(ok, "Shapes and borders", if ok { String::new() } else { format!("wrong colours {got:?}") });
+            say(ok, "Shapes and borders", if ok { String::new() } else { format!("wrong colors {got:?}") });
         }
         Err(e) => say(false, "Shapes and borders", format!("{e:?}")),
     }
 }
 
-fn encode(g: &Gpu, hardware: bool, say: &mut impl FnMut(bool, &str, String)) {
-    let what = if hardware { "Graphics card encoder" } else { "Processor encoder" };
+fn encode(g: &Gpu, what: &str, hardware: bool, direct: bool, say: &mut impl FnMut(bool, &str, String)) {
     let go = || -> Result<String, String> {
         let sp = Shape { w: 1920, h: 1080, fps: 60, kbps: 6000 };
         let mut aac = Aac::new(160)?;
-        let path = videos().join(format!("{} test {}.mp4", stamp(), if hardware { "graphics card" } else { "processor" }));
+        let path = videos().join(format!("{} test {}.mp4", stamp(), what.to_lowercase()));
         let track = Arc::new(Mutex::new(Track { rec: Some(RecTrack::new(path, sp, &aac.asc, vec![]).map_err(|e| e.to_string())?), ..Default::default() }));
         let count = Arc::new(Mutex::new((0u32, 0usize)));
         let (t2, c2, asc) = (track.clone(), count.clone(), aac.asc.clone());
         let e = Encoder::new(
             g,
-            Settings { w: sp.w, h: sp.h, fps: sp.fps, kbps: sp.kbps, hardware, codec: Codec::H264, key_secs: 2, bframes: 0, effort: None },
+            Settings { w: sp.w, h: sp.h, fps: sp.fps, kbps: sp.kbps, hardware, direct, codec: Codec::H264, key_secs: 2, bframes: 0, effort: None },
             Box::new(move |us, f| {
                 let mut c = c2.lock().unwrap();
                 *c = (c.0 + 1, c.1 + f.data.len());
@@ -112,6 +113,9 @@ fn encode(g: &Gpu, hardware: bool, say: &mut impl FnMut(bool, &str, String)) {
             logger(),
         )
         .map_err(|e| format!("{e:?}"))?;
+        if e.direct != direct {
+            return Err("it didn't work, so Windows does it instead. The log says why".into());
+        }
         let name = e.name.clone();
         let pic = g.target(sp.w, sp.h).map_err(|e| format!("{e:?}"))?;
         let t0 = Instant::now();
@@ -155,7 +159,7 @@ fn speeds(g: &Gpu, say: &mut impl FnMut(bool, &str, String)) {
     let run = |w: u32, h: u32, kbps: u32, bframes: u32, codec: Codec| -> Result<(f64, f64, bool), String> {
         let seen = Arc::new(Mutex::new((0u32, 0u64, false, true)));
         let s2 = seen.clone();
-        let set = Settings { w, h, fps: 60, kbps, hardware: true, codec, key_secs: 2, bframes, effort: None };
+        let set = Settings { w, h, fps: 60, kbps, hardware: true, direct: true, codec, key_secs: 2, bframes, effort: None };
         let e = Encoder::new(g, set, Box::new(move |dts, f| {
             let mut s = s2.lock().unwrap();
             s.3 &= s.0 == 0 || dts > s.1;
@@ -208,7 +212,7 @@ fn speeds(g: &Gpu, say: &mut impl FnMut(bool, &str, String)) {
     let _ = std::fs::write(crate::app::folder().join("bench.json"), serde_json::json!({ "ok": good, "b": b }).to_string());
 }
 
-/// Opens a small see-through page and checks its colours and transparency.
+/// Opens a small see-through page and checks its colors and transparency.
 fn page(g: &Gpu, say: &mut impl FnMut(bool, &str, String)) {
     let Ok(dev) = winrt_device(g) else { return };
     let web = crate::web::Web::start(logger());
@@ -231,7 +235,7 @@ fn page(g: &Gpu, say: &mut impl FnMut(bool, &str, String)) {
             web.send(crate::web::Msg::Quit);
             return say(true, "Web pages in scenes", "see-through parts work".into());
         }
-        last = format!("wrong colours {:?} {:?}", at(40), at(160));
+        last = format!("wrong colors {:?} {:?}", at(40), at(160));
     }
     web.send(crate::web::Msg::Quit);
     say(false, "Web pages in scenes", last);

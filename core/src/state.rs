@@ -58,6 +58,9 @@ pub struct State {
     pub kf: u32,
     /// B-frames: sharper motion at the same bitrate.
     pub bframes: bool,
+    /// Speak to NVIDIA's and AMD's encoders directly, for a better picture. Off goes through Windows.
+    #[serde(default = "yes")]
+    pub direct: bool,
     /// How hard the graphics card works on each frame: light, balanced or best.
     pub effort: String,
     /// Preview frames a second while another app is in front.
@@ -66,6 +69,12 @@ pub struct State {
     /// Stop drawing the interface and preview while a game covers them.
     #[serde(default = "yes")]
     pub eco: bool,
+    /// Games come first: slow the preview down when the graphics card is full.
+    #[serde(default = "yes")]
+    pub first: bool,
+    /// Safe drawing: whole windows and copied pictures, for graphics drivers that get the quick way wrong.
+    #[serde(rename = "plainDraw")]
+    pub plain: bool,
 }
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -227,6 +236,21 @@ pub struct Page {
     pub css: String,
     pub opt: serde_json::Value,
 }
+impl Page {
+    /// Can it stop completely while it's out of every scene? Alerts are heard in any scene, so those stay awake,
+    /// and so do Orbyte's own pages, which hardly do anything until a message comes.
+    pub fn may_sleep(&self) -> bool {
+        const ALERTS: [&str; 12] = ["streamelements.com", "streamlabs.com", "ko-fi.com", "soundalerts.com", "tangia.co", "streamerbot", "tikfinity", "blerp.com", "throne.com", "fourthwall.com", "pally.gg", "alert"];
+        match (self.kind.as_str(), self.opt["sleep"].as_str().unwrap_or("auto")) {
+            ("lottie", _) | ("browser", "on") => true,
+            ("browser", "auto") => {
+                let u = self.url.to_lowercase();
+                !ALERTS.iter().any(|a| u.contains(a)) && !self.opt["file"].as_str().unwrap_or("").to_lowercase().contains("alert")
+            }
+            _ => false,
+        }
+    }
+}
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Studio {
@@ -342,9 +366,9 @@ impl State {
     /// Would both make the same picture? Then only sound changed, and nothing needs drawing again.
     /// Every setting is named, so a new one can't be forgotten here.
     pub fn same_but_sound(&self, o: &State) -> bool {
-        let State { ch: _, scene, scenes, out, enc, codec, studio, split, vcam, trans, trans_ms, sting, auto, style, adapt, keep, clip, plug, kf, bframes, effort, pfps, eco } = self;
+        let State { ch: _, scene, scenes, out, enc, codec, studio, split, vcam, trans, trans_ms, sting, auto, style, adapt, keep, clip, plug, kf, bframes, effort, pfps, eco, first: _, plain, direct: _ } = self;
         *scene == o.scene && *scenes == o.scenes && *out == o.out && *enc == o.enc && *codec == o.codec && *studio == o.studio && *split == o.split && *vcam == o.vcam && *trans == o.trans && *trans_ms == o.trans_ms && *sting == o.sting
-            && *auto == o.auto && *style == o.style && *adapt == o.adapt && *keep == o.keep && *clip == o.clip && *plug == o.plug && *kf == o.kf && *bframes == o.bframes && *effort == o.effort && *pfps == o.pfps && *eco == o.eco
+            && *auto == o.auto && *style == o.style && *adapt == o.adapt && *keep == o.keep && *clip == o.clip && *plug == o.plug && *kf == o.kf && *bframes == o.bframes && *effort == o.effort && *pfps == o.pfps && *eco == o.eco && *plain == o.plain
     }
     pub fn pages(&self) -> Vec<Page> {
         let all = self.scenes.iter().flat_map(|s| &s.src).filter(|s| is_page(&s.kind) && (s.kind != "browser" || !s.opt["file"].as_str().unwrap_or("").is_empty() || s.url.starts_with("https://") || s.url.starts_with("http://")));
@@ -357,6 +381,10 @@ impl State {
     pub fn video(&self, source: &str) -> Option<Video> {
         let s = self.scenes.iter().flat_map(|s| &s.src).find(|s| s.id == source)?;
         serde_json::from_value(s.opt.clone()).ok().filter(|v: &Video| !v.path.is_empty())
+    }
+    /// How much later a camera is shown, in milliseconds. One camera has one delay, wherever it's used.
+    pub fn camera_delay(&self, target: &str) -> u64 {
+        self.scenes.iter().flat_map(|s| &s.src).filter(|s| s.target == target).filter_map(|s| s.opt["delay"].as_f64()).fold(0.0, f64::max).clamp(0.0, 500.0) as u64
     }
     /// Seconds of finished video to hold for clips and replays.
     pub fn hold(&self) -> u64 {
@@ -469,5 +497,19 @@ mod tests {
         assert_eq!((p.len(), p[0].url.as_str()), (1, "https://old.example"));
         assert_eq!(s.quads(&s.scene, false)[0].rect[0], 0.0);
         assert_eq!(s.quads(&s.studio.scene, false)[0].rect[0], 0.5);
+    }
+
+    #[test]
+    fn only_quiet_pages_sleep() {
+        let page = |kind: &str, url: &str, opt| super::Page { id: "a".into(), kind: kind.into(), url: url.into(), w: 1, h: 1, css: String::new(), opt };
+        let none = serde_json::json!({});
+        assert!(page("browser", "https://example.com/scores", none.clone()).may_sleep());
+        assert!(page("lottie", "", none.clone()).may_sleep());
+        assert!(!page("browser", "https://StreamElements.com/overlay/1", none.clone()).may_sleep());
+        assert!(!page("alert", "", none.clone()).may_sleep() && !page("chat", "", none.clone()).may_sleep() && !page("plugin", "", none).may_sleep());
+        // What you pick wins.
+        assert!(page("browser", "https://streamelements.com/overlay/1", serde_json::json!({ "sleep": "on" })).may_sleep());
+        assert!(!page("browser", "https://example.com/", serde_json::json!({ "sleep": "off" })).may_sleep());
+        assert!(!page("browser", "", serde_json::json!({ "file": "C:\\x\\My Alerts.html" })).may_sleep());
     }
 }
