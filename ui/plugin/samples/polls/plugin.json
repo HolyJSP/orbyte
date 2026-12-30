@@ -14,7 +14,7 @@
     { "id": "say", "label": "Post the poll and its result in chat", "type": "switch", "value": true, "note": "On every site you're live on and signed in to" },
     { "id": "mods", "label": "Mods can type !poll and !endpoll", "type": "switch", "value": true, "note": "Like this: !poll Next map? | Ascent | Bind" },
     { "id": "keep", "label": "Seconds the result stays on stream", "type": "number", "value": 20, "min": 3, "max": 600 },
-    { "id": "color", "label": "Bar colour", "type": "color", "value": "#2f7bff" }
+    { "id": "color", "label": "Bar color", "type": "color", "value": "#2f7bff" }
   ],
   "actions": [
     { "id": "end", "label": "End the poll" },

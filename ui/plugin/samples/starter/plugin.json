@@ -13,7 +13,7 @@
   "hosts": [],
   "settings": [
     { "id": "reply", "label": "What !hello answers", "type": "text", "value": "Hi {user}!" },
-    { "id": "color", "label": "Overlay colour", "type": "color", "value": "#2f7bff" }
+    { "id": "color", "label": "Overlay color", "type": "color", "value": "#2f7bff" }
   ],
   "actions": [{ "id": "wave", "label": "Wave on stream" }]
 }

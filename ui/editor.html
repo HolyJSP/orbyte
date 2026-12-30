@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en-US" data-look="midnight">
+<head>
+<meta charset="utf-8">
+<title>Orbyte clips</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self'">
+<link rel="stylesheet" href="fonts.css">
+<link rel="stylesheet" href="editor.css">
+</head>
+<body>
+<header id="top"><b id="brand"></b><span id="state" role="status" aria-live="polite"></span><span id="win"></span></header>
+<nav id="list" aria-label="Clips"></nav>
+<main id="stage"><canvas id="view" tabindex="0" role="img" aria-label="Preview"></canvas><p id="tip"></p><div id="none" hidden></div></main>
+<aside id="side" aria-label="Edits"></aside>
+<footer id="bar">
+  <button id="play" class="ic" type="button" aria-label="Play" title="Play (Space)"></button>
+  <output id="now">0:00.0</output>
+  <div id="line">
+    <canvas id="strip" aria-hidden="true"></canvas><canvas id="wave" aria-hidden="true"></canvas>
+    <i class="off" id="offa"></i><i class="off" id="offb"></i><i id="keep"></i>
+    <button class="grip" id="ga" type="button" role="slider" aria-label="Start"></button>
+    <button class="grip" id="gb" type="button" role="slider" aria-label="End"></button>
+    <i id="head"></i>
+  </div>
+  <output id="len">0:00.0</output>
+</footer>
+<dialog id="dlg" aria-labelledby="dt"></dialog>
+<div id="toasts" role="status" aria-live="polite"></div>
+<script src="boot.js"></script>
+<script src="icons.js"></script>
+<script src="brands.js"></script>
+<script src="editor.js"></script>
+</body>
+</html>

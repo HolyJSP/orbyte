@@ -11,8 +11,8 @@
   "overlay": { "page": "overlay.html", "w": 900, "h": 120 },
   "permissions": [],
   "settings": [
-    { "id": "left", "label": "Left team's colour", "type": "color", "value": "#2f7bff" },
-    { "id": "right", "label": "Right team's colour", "type": "color", "value": "#e8a531" }
+    { "id": "left", "label": "Left team's color", "type": "color", "value": "#2f7bff" },
+    { "id": "right", "label": "Right team's color", "type": "color", "value": "#e8a531" }
   ],
   "actions": [
     { "id": "a", "label": "Point for the left team" },
