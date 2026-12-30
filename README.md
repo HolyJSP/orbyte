@@ -2,7 +2,7 @@
 
 Streaming and recording studio for Windows, written in Rust. MIT licensed. Support: https://discord.gg/CqbzRCGZBA
 
-**Version 0.20.0 is an early test build.** Record something first, then try a real stream.
+**Version 0.30.0 is an early test build.** Record something first, then try a real stream.
 
 ## Run it
 
@@ -14,12 +14,16 @@ Needs 64-bit Windows 11, or Windows 10 version 2004 or newer.
 
 Recordings go to `Videos\Orbyte`. Settings and the log are in `%APPDATA%\Orbyte`. Stream keys are in Windows Credential Manager.
 
+## Find anything
+
+Press **Ctrl+K**, or **Search** in the top bar, and type what you want: a setting, scene, source or action. It knows other words too, like webcam, bitrate or browser source. Point at any icon to see its name and hotkey.
+
 ## What's in the code
 
 | Folder | What it does |
 |---|---|
 | `core/` | Works on any system and has tests: rewind delay and RTMP (from OBS-InstaDelay), Twitch (from obs-mod-bot), YouTube and Kick sign-in, plugin loading, MP4 recording, audio mixer and effects |
-| `app/` | Windows only: window, screen/window/camera capture, drawing (Direct3D 11), H.264, HEVC and AV1 encoding (Media Foundation), sound capture (WASAPI) |
+| `app/` | Windows only: window, screen/window/camera capture, drawing (Direct3D 11), H.264, HEVC and AV1 encoding (NVENC, AMF and Media Foundation), sound capture (WASAPI) |
 | `vcam/` | The virtual camera: a small DLL that Discord, Zoom and browsers load |
 | `ui/` | The interface, the plugin helper and samples, and the guides. Open `ui/index.html` through a local web server to run it as a demo |
 
@@ -185,11 +189,24 @@ After updating, sign in to Twitch and Kick again so the new mod tools are allowe
 
 An optional dock with viewers, followers, title and category from Twitch, YouTube and Kick. Open it from the Docks menu.
 
-## After-stream summary
+## Stream reports
 
-When you end a stream, Orbyte shows its peak viewers, new follows and subs, tips, dropped frames, clips and marks. Open the latest one again from **File → Last stream summary**.
+When you end a stream, Orbyte opens a report: average and peak viewers, follows, subs, tips, chat, clips and dropped frames, with a chart of viewers and chat through the stream. Under it are the moments to look back at, your most active chatters and how each game did. Once you have a few, it says how you did against your usual.
+
+Open **Reports** in the top bar to see any of your last 100 streams, or copy one as text. They stay on your PC in `reports.json`, and each profile has its own.
 
 Viewers need a sign-in to Twitch, YouTube or Kick, and are checked about once a minute while you're live. Follows, subs and tips come from the accounts in **Settings → Connections**, and a dash means nothing connected could tell. Tips in different currencies are added up separately.
+
+## Edit and share clips
+
+Open **Clips** in the top bar, or press **Edit** when a clip saves. The editor opens in its own window. Nothing of it runs until then, and closing the window ends all of it.
+
+- **Trim:** drag the ends of the timeline. **I** and **O** set the start and end where you are, **Space** plays, and the arrow keys move one picture at a time.
+- **Shape:** keep the original, or make it vertical (1080 × 1920) or square. **Fill** crops, **Cam** puts your webcam on top, and **Whole** shows everything over a blurred copy. Drag the picture to move it.
+- **Save edits** makes a new file next to the clip. The original is never changed. Ctrl+Z undoes and Ctrl+S saves.
+- **Share:** YouTube uploads from the editor once you're signed in. TikTok and Instagram only take videos from apps they have reviewed, so Orbyte copies your caption, opens their page and shows you the file to drag in.
+
+YouTube keeps uploads private until Google has reviewed the app they came from, which is the app behind your own client ID. Until then, post public videos through YouTube's own page. The editor offers it.
 
 ## Custom docks
 
@@ -246,7 +263,7 @@ Add a source and pick **Alerts**, **Chat box**, **Web page** or **Lottie animati
 ## Make plugins and themes
 
 - [Plugin guide](ui/docs/PLUGINS.md): small web pages and scripts that add docks, overlays, chat commands and hotkeys. **Settings, Plugins, Make a plugin** writes a working one to start from.
-- [Theme guide](ui/docs/THEMES.md): ten colours, a corner size and a font. **Settings, Look and size, New theme** lets you make one by eye.
+- [Theme guide](ui/docs/THEMES.md): ten colors, a corner size and a font. **Settings, Look and size, New theme** lets you make one by eye.
 
 Both guides also open inside Orbyte.
 
@@ -274,6 +291,10 @@ Reading Kick chat still uses the number from your channel page, because Kick's o
 
 Keyframes can be 1, 2 or 4 seconds apart. Keep 2 unless you only stream to YouTube or record. **Video chip effort** decides how hard the graphics card works on each frame, and **B-frames** make motion look cleaner at the same bitrate on cards that support them.
 
+**Direct encoding** (on by default) speaks to NVIDIA's and AMD's encoders without Windows in between. That's how Orbyte gets a quick first look at each picture and spends more bits where the eye notices. NVIDIA needs driver 531.61 or newer. If anything goes wrong while you're live, Orbyte moves to the Windows way and the stream carries on. If a driver ever takes Orbyte down while starting, it's off the next time and you're told. The code is in `core/src/card/`, where pretend drivers test it. `nv_api.rs` and `amd_api.rs` are made from the makers' own headers with bindgen, and the build stops if a structure has the wrong size.
+
+Pictures that get smaller, like a 1440p game in a 1080p stream, are scaled with a Catmull-Rom filter that looks at every point. **Video chip effort: Light** uses the quick way instead, and so does the preview.
+
 ## Keeping usage low
 
 **Settings, Performance** shows what Orbyte itself uses and has a **Lowest usage** preset. By itself, Orbyte:
@@ -281,15 +302,32 @@ Keyframes can be 1, 2 or 4 seconds apart. Keep 2 unless you only stream to YouTu
 - stops drawing its window and preview when a game covers it or it's minimized
 - slows the preview down while another app is in front
 - doesn't redraw a scene when nothing in it changed
+- draws the sound meters in its engine, and only updates the parts of the window that changed
+- skips sources that something solid covers completely, like a screen behind a full-screen game
+- uses the smallest camera mode that still looks sharp at the size you show it
+- shares one browser between its window, docks and the clip editor
+- lets go of your mic and other sounds while it's covered and you aren't live or recording
+- slows its own preview when your graphics card is full. That's **Put my game first**
 - pauses web pages and screen captures that aren't in the scene on screen
+- stops web pages completely after a minute out of every scene, unless they play alerts. Change it for one page in its **Source settings**
+- stops capturing screens, windows and overlays while Orbyte is covered and you aren't live or recording
+- runs overlays from the same website in one process
+- holds its window still while it's in view and you're in something else, like chat on a second monitor. Chat, viewers and the preview keep updating, but nothing slides or pulses. Point at the window and it's back to normal
+- closes its window's browser once a game has covered it for a minute, and opens it again when you come back
 - keeps one copy of the finished video for the stream, clips and recording
 - turns camera and replay video into pictures on the graphics card, when it can
+
+**While the browser is closed**, the engine does its work: chat commands, blocked words, timed messages, alerts, scene rules, hotkeys, the delay timer and your report. It closes only when nothing needs it. It stays open in studio mode and mini mode, while something is open on screen, and while plugins run. Docks that show a website keep their own page. Turn it off with **Close this window's browser while I play** in **Settings, Performance**.
+
+**Mini mode** turns the window into a small bar that stays on top: time, viewers, scene, mic, clip, mark, chat and end stream. Chat, the bot, alerts and the stream report carry on, and everything else stops being drawn. Open it next to the window buttons or with a hotkey. A game in exclusive fullscreen covers it, so use borderless there.
+
+**Safe drawing** goes back to the older way of drawing. Turn it on if the preview flickers or the sound meters look wrong.
 
 **Test this PC** finds the biggest size your graphics card can make, and turns B-frames on if they work. If a game stutters while you stream, cap its frame rate a little below its top speed first.
 
 ## Shape and style
 
-Double-click a source in the preview, or pick it and press the wand in Sources. Any source can have rounded corners, a circle, soft square or hexagon shape, a border, a glow or shadow, opacity, tilt, mirroring, crop, colour changes and a soft edge. Cameras, screens, windows and images can also use a green screen. Scenes inside scenes take the shape, border, glow and opacity. Save a look as a quick style to reuse it.
+Double-click a source in the preview, or pick it and press the wand in Sources. Any source can have rounded corners, a circle, soft square or hexagon shape, a border, a glow or shadow, opacity, tilt, mirroring, crop, color changes and a soft edge. Cameras, screens, windows and images can also use a green screen. Scenes inside scenes take the shape, border, glow and opacity. Save a look as a quick style to reuse it.
 
 ## Editing in the preview
 
@@ -310,6 +348,10 @@ The corner-frame button above the preview shows the safe area. On vertical video
 
 Blue is comfortable, yellow is loud, and red is close to the limit. The thin line marks the loudest moment of the last second or so. If a sound hits the limit, its volume shows **Too loud** for two seconds.
 
+Every mic has a clock of its own that runs a hair fast or slow. Orbyte watches for that and corrects it, by at most 0.05%, so sound stays in step in long streams.
+
+If your voice and lips don't match, right-click the sound and pick **Delay to match video**, or set **Show it later by** in the camera's Source settings. A delayed camera keeps its pictures in graphics memory: about 125 MB for half a second of 1080p at 30 fps.
+
 ## Names, order and size
 
 Double-click any scene, source or sound to rename it, and drag it to move it. **Ctrl +**, **Ctrl -** and **Ctrl 0** change the size of the whole interface. Double-click a dock's name to fill the window with it, and again to go back.
@@ -322,7 +364,7 @@ In **Settings → Audio routing**, turn off VOD for anything you want live only.
 
 ## Clips and replays
 
-F8 saves the last 45 seconds. While Orbyte is open it owns F8, so pick another key in **Settings → Hotkeys** if a game needs it. Ctrl+Alt+X shows viewers the last 10 seconds again, without sound. Change both in **Settings → Clips**.
+F8 saves the last 45 seconds in **Videos, Orbyte, Clips**, named by date and game: `12-29-2026-Counter-Strike 2.mp4`, then `(2)`, `(3)` and so on. The game is the one picked in Controls. If you haven't picked one, it's the title of the captured window you're playing in, and otherwise just "Clip". While Orbyte is open it owns F8, so pick another key in **Settings → Hotkeys** if a game needs it. Ctrl+Alt+X shows viewers the last 10 seconds again, without sound. Change both in **Settings → Clips**.
 
 ## Marking moments
 
@@ -353,22 +395,30 @@ Copies only update themselves when they were built this way, and only accept upd
 
 ## Design rules
 
-Keep these when you add a screen or a plugin panel. They were set with the [Unslop](https://github.com/heydamir/unslop) skill by Damir Sokolovsky (CC BY 4.0).
+Keep these when you add a screen or a plugin panel. They were set with the [Unslop](https://github.com/heydamir/unslop) skill by Damir Sokolovsky (CC BY 4.0) and checked with [Impeccable](https://github.com/pbakaus/impeccable) by Paul Bakaus (Apache 2.0).
 
 - **Red is the tally light.** It only marks what viewers are seeing: the live scene, the live picture and the End stream button. Peaking sound and problems are the exceptions.
 - **Blue is for what you do next**: the main button, switches, focus. Anything merely selected gets a small lighter step (`--step`) with a thin rim (`--rim`).
+- Never mark a rounded row with a bar down one side. Use a tint, a thin rim or the icon's color.
+- Notes sit 8 px under the field they explain, and 12 px above the first card.
 - Docks are a raised frame (`--panel`) around a darker inside (`--well`).
-- Text is 12, 13, 14, 16 or 18 px, with 11 for tags. Weight is 400, 500 for labels and 600 for names and titles. Nothing heavier.
+- Text is 12, 13, 14, 16 or 18 px (h3 is 14), with 11 for tags. Weight is 400, 500 for labels and 600 for names and titles. Nothing heavier.
 - Icons are Lucide, 16 px, and take the color of the words beside them.
 - Spacing goes in steps of 4. Controls are 28 or 32 px high.
 - Live and recording times use `--mono`, as hours, minutes and seconds.
-- Labels, buttons and one-line notes have no full stop.
+- Labels, buttons and one-line notes have no period.
 
 ## Building
 
-To time the busiest parts of the engine, run `cargo run --release -p orbyte-core --example bench`.
+To time the busiest parts of the engine, run `cargo run --release -p orbyte-core --example bench`. [PERF.md](PERF.md) lists what was tried and what it did.
 
 Keep the source outside OneDrive, for example in `C:\orbyte`. A build writes thousands of files, and OneDrive will try to upload them all.
+
+The engine's stand-in for the page is `core/src/standin.rs`. If you change chat, the bot, alerts or the report in `ui/app.js`, change it there too, then run `tests/standin.py`. It plays the same streams to both and shows anything they do differently.
+
+`cargo test --release -p orbyte-core --test budget` fails when mixing sound, planning a scene or packing a picture gets slower or asks for more memory than its budget. `python3 tests/soak.py` runs a two-day stream in fast forward and fails if memory keeps growing.
+
+Everything people read is in US English. `python3 tests/us_english.py` finds what isn't.
 
 ## Not done yet
 
@@ -376,4 +426,4 @@ Replay sound, hearing video files in your headset, virtual camera sound, 32-bit 
 
 ## Other people's work
 
-Lucide icons (ISC), lottie-web (MIT), Inter, Barlow and IBM Plex Mono fonts (OFL 1.1), Fraunhofer FDK AAC (see `FDK-AAC-NOTICE.txt`), RNNoise through nnnoiseless (BSD), and the Rust crates in `Cargo.lock`.
+NVIDIA's Video Codec and AMD's AMF headers (MIT), Lucide icons (ISC), service marks from Simple Icons (they belong to their companies and only say which service is meant), lottie-web (MIT), Inter, Barlow and IBM Plex Mono fonts (OFL 1.1), Fraunhofer FDK AAC (see `FDK-AAC-NOTICE.txt`), RNNoise through nnnoiseless (BSD), and the Rust crates in `Cargo.lock`.

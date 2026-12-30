@@ -1,3 +1,46 @@
+Empty lists now say what goes in them and have a button to start: sources, audio, chat, auto scenes, commands and backups.
+Hotkeys you've set stand out from the ones you haven't.
+Settings are easier to scan: each title sits with its own group, and help text is easier to read.
+Live, VOD and Rec are easier to hit.
+Search opens faster.
+If a saved theme is missing, Orbyte uses Midnight instead of losing its look.
+The log can't fill your disk or slow things down when something keeps going wrong.
+NVIDIA and AMD cards are used directly, for a better picture at the same bitrate. If a card or driver doesn't get along with it, Orbyte goes back to the old way by itself. The switch is in Settings, Video.
+Playing at 1440p or 4K and streaming smaller looks sharper: text and thin lines no longer shimmer or break up.
+Sound stays in step with the picture in long streams, even when your mic's clock runs a little fast or slow.
+Camera ahead of your voice? Set "Show it later by" in the camera's Source settings. If your voice is ahead, pick "Delay to match video" in the mic's menu.
+New clips are named by date and game, like 12-29-2026-Counter-Strike 2.
+Everything is in US English, with US dates and times.
+Chat on a second monitor is far lighter: with your game in front, Orbyte's window uses about a fifth of the processor it did.
+Nothing slides or pulses while you play. Point at the window and it's back to normal.
+Tidier scroll bars in Controls and Audio.
+Orbyte closes its window's browser while a game covers it, which gives nearly all of the window's memory back. It opens again in about a second when you return.
+Chat commands, blocked words, timed messages, alerts, scene rules, hotkeys and your stream report carry on meanwhile.
+Twitch chat is now read by the engine, so no message is missed when the window sleeps or restarts.
+Orbyte's window uses about a third less of your processor while you're live.
+Sources hidden behind a full-screen game or picture are no longer captured or drawn.
+Your webcam runs at the size and speed you use, not always at 1080p.
+Docks and the clip editor share Orbyte's browser, so they need less memory. Sign in once more in docks that show a website.
+Put my game first: if your graphics card is full, Orbyte slows its own preview and leaves your stream alone.
+If the preview flickers or the meters look wrong, turn on Safe drawing in Settings, Performance.
+Mini mode: Orbyte shrinks to a small bar on top of your game, with chat one press away. It uses far less of your processor than the full window.
+Press Ctrl+K to search every setting, scene, source and action.
+Point at any icon to see its name and hotkey right away.
+Overlays that aren't in a scene go to sleep after a minute. Alerts stay awake, and you can choose for each page.
+Orbyte stops capturing your screen when it's covered and you aren't live or recording.
+Several overlays from the same website share memory.
+Scenes with a screen or game no longer start with a black picture when you come back to them.
+Clip editor in its own window: trim, make it vertical or square, put your cam on top, and press Save edits. Your original clip stays as it was.
+Share clips: upload to YouTube from the editor, or open TikTok and Instagram with your caption copied and the file ready to drag in.
+Stream reports after every stream, with viewers, chat, moments to look back at and how you did against your usual.
+The editor and the reports use nothing until you open them.
+Twitch, YouTube, Kick, TikTok, X, Facebook and Discord show their own icons everywhere.
+Your own Kick sub badges show in chat. Disconnect and connect Kick chat once to pick them up.
+Sound is encoded once when live, the VOD and your recording are the same, so streaming takes less of your processor.
+A very fast chat is drawn ten times a second and uses about a third of what it did.
+Each dock's menu is always in its corner, and names no longer get cut off in narrow docks.
+Settings are grouped, with more room around notes. Quiet text and empty boxes are easier to read.
+One bar at the top: minimize, maximize and close sit next to Orbyte's menus. Drag any empty part of it to move the window.
 Busy chats use far less of your processor, and lines slide in only while chat is calm.
 Noise removal on a mic takes about half the work, with exactly the same sound.
 Moving a fader sends only the sound settings, and no longer redraws the picture.
