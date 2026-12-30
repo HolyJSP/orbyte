@@ -107,7 +107,7 @@ pub async fn finish_device(
             continue;
         }
         return Err(if body.contains("access_denied") {
-            "Sign-in was cancelled on Twitch.".into()
+            "Sign-in was canceled on Twitch.".into()
         } else {
             format!("Sign-in failed: {body}")
         });

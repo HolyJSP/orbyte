@@ -15,6 +15,8 @@ pub struct Accounts {
     pub sites: Vec<Site>,
     /// Kick's number for your chat, and the YouTube channel whose chat to read.
     pub kick_room: Option<u64>,
+    /// Your own sub badges on Kick: months and picture. None when the page was never read for them.
+    pub kick_badges: Option<Vec<(u32, String)>>,
     pub youtube: String,
     /// Who can see a YouTube stream that Orbyte sets up: public, unlisted or private.
     pub youtube_privacy: String,
@@ -126,7 +128,7 @@ impl Accounts {
         json!({ "clientId": self.client_id, "login": self.login, "signin": secret("twitch-signin").is_some(), "stale": tokens().is_some_and(|t| t.scope_version < orbyte_core::twitch::SCOPE_VERSION),
             "ytSign": secret("youtube-signin").is_some(), "ytName": self.youtube_name, "ytPrivacy": if self.youtube_privacy.is_empty() { "unlisted" } else { &self.youtube_privacy },
             "kickSign": secret("kick-signin").is_some(), "kickName": self.kick_name, "xSign": secret("x-signin").is_some(), "discord": secret("discord-webhook").is_some(), "discordName": self.discord_name,
-            "kick": self.kick_room, "youtube": self.youtube, "hasYoutube": secret("youtube-api").is_some(), "hasStreamelements": secret("streamelements").is_some(), "sites": sites })
+            "kick": self.kick_room, "kickBadges": self.kick_badges, "youtube": self.youtube, "hasYoutube": secret("youtube-api").is_some(), "hasStreamelements": secret("streamelements").is_some(), "sites": sites })
     }
 
     /// Add or change a site. Fields left out stay as they are. Returns its id.

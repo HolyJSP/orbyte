@@ -12,12 +12,14 @@ use orbyte_core::adapt::Adapt;
 use orbyte_core::feeds::{self, Out};
 use orbyte_core::marks::{Marks, Spot};
 use orbyte_core::remote::{self, Remote};
+use orbyte_core::standin::StandIn;
 use orbyte_core::state::merge;
 use orbyte_core::twitch::{self, Twitch};
 use orbyte_core::sites::{self, Kick, Login, YouTube};
 use orbyte_core::{obs, plugins, speed, update};
 use serde_json::{Value, json};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -98,11 +100,15 @@ fn plugin_copy(from: &str, rename: Option<(&str, &str)>) -> Result<String, Strin
     }
     Ok(id.into())
 }
-static UI: Dir = include_dir!("$CARGO_MANIFEST_DIR/../ui");
+pub static UI: Dir = include_dir!("$CARGO_MANIFEST_DIR/../ui");
 
 pub enum Ev {
     /// From the interface.
     Ipc(Value),
+    /// From the clip editor's window.
+    Desk(Value),
+    /// To the clip editor, if it's open.
+    ToDesk(Value),
     /// To the interface.
     Emit(Value),
     Key(u32),
@@ -110,6 +116,8 @@ pub enum Ev {
     Covered,
     /// Has been out of sight for a minute.
     Rest,
+    /// For the page's stand-in.
+    Stand(Value),
     /// A page's program stopped, and whether it took the whole browser with it.
     Gone(Who, bool),
     Rebuild(u8),
@@ -120,6 +128,7 @@ pub enum Ev {
 pub enum Who {
     Main,
     Dock(String),
+    Desk,
 }
 
 pub fn folder() -> PathBuf {
@@ -134,7 +143,7 @@ fn home_of(profile: &str) -> PathBuf {
 }
 /// Each profile has its own, and the rest is shared.
 fn place(name: &str) -> PathBuf {
-    if ["studio.json", "accounts.json"].contains(&name) { home() } else { folder() }
+    if ["studio.json", "accounts.json", "reports.json"].contains(&name) { home() } else { folder() }
 }
 /// Browser data for docks and page windows, so each profile stays signed in to its own accounts.
 fn pages_of(profile: &str) -> PathBuf {
@@ -166,6 +175,14 @@ fn local() -> SYSTEMTIME {
 pub fn stamp() -> String {
     let t = local();
     format!("Orbyte {:04}-{:02}-{:02} {:02}.{:02}.{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+/// How the browser is started. Every page of Orbyte's window, docks and the clip editor share one, and that only
+/// works if they all ask for the same. The first part is wry's own default. The rest keeps timers right while the
+/// interface sleeps.
+pub const BROWSER: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,IntensiveWakeUpThrottling,CalculateNativeWinOcclusion --autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --disable-extensions --disable-component-update";
+/// Docks keep their own cookies and sign-ins, apart from Orbyte's page and from other profiles.
+fn docks_of(profile: &str) -> String {
+    format!("docks-{profile}")
 }
 pub fn open(what: &str) {
     unsafe {
@@ -244,17 +261,11 @@ fn only_one(patient: bool) -> Option<HANDLE> {
 
 pub fn logger() -> orbyte_core::Logger {
     let _ = std::fs::create_dir_all(folder());
-    let path = folder().join("orbyte.log");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2_000_000) {
-        let _ = std::fs::rename(&path, folder().join("orbyte.old.log"));
-    }
-    let file = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(path).ok());
+    let file = Mutex::new(orbyte_core::log::Log::open(&folder().join("orbyte.log")));
     Arc::new(move |m: String| {
-        use std::io::Write;
         let t = local();
-        if let Some(f) = file.lock().unwrap().as_mut() {
-            let _ = writeln!(f, "{:02}:{:02}:{:02} {m}", t.wHour, t.wMinute, t.wSecond);
-        }
+        let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+        f.say(&format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond), &m);
     })
 }
 
@@ -293,13 +304,25 @@ struct App {
     glance: Arc<Mutex<String>>,
     /// Web pages in their own windows, such as a site's chat.
     pops: Vec<(Window, WebView)>,
-    pop_context: WebContext,
+    /// The clip editor, while its window is open.
+    desk: Option<crate::desk::Editor>,
     /// Web pages shown inside docks, by dock.
     docks: HashMap<String, DockPage>,
+    /// Does the page's work while its browser is closed.
+    stand: Option<StandIn>,
+    /// The page was asked to leave, so messages wait here until it answers. The number counts the seconds.
+    held: RefCell<Option<(Vec<Value>, u8)>>,
+    /// The newest emotes and badges, for whoever draws chat next.
+    emotes: RefCell<Value>,
+    /// How the window was before it became the small bar: size, place, maximized.
+    small: Option<(PhysicalSize<u32>, PhysicalPosition<i32>, bool)>,
+    /// Where the bar was last time.
+    small_at: Option<PhysicalPosition<i32>>,
     /// The pages are asleep because nobody can see them.
     asleep: bool,
     /// When the interface last had to be brought back.
     falls: Vec<Instant>,
+    maxed: bool,
     /// When the stream and the recording began, for a page that comes back.
     began: [Option<Instant>; 2],
     paused: bool,
@@ -316,6 +339,8 @@ struct App {
     obs_site: Option<Value>,
     session: Value,
     crashed: Value,
+    /// The last run went down while starting direct encoding, so it's off now.
+    direct_off: bool,
     fresh: Option<update::Manifest>,
 }
 
@@ -335,6 +360,12 @@ pub fn run() {
     }
     let profiles: Profiles = serde_json::from_value::<Profiles>(load(PROFILES)).unwrap_or_default().ready();
     accounts::use_profile(&profiles.active);
+    let mut latest = load_studio(&log);
+    let direct_off = crate::encoder::crashed() && latest["S"].is_object();
+    if direct_off {
+        latest["S"]["direct"] = json!(false);
+        log("Orbyte closed while starting direct encoding, so it's off now".into());
+    }
     let mut crashed = load(SESSION);
     if crashed.is_object() {
         crashed["why"] = json!(why);
@@ -348,12 +379,10 @@ pub fn run() {
         }
     }));
     let web_data = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Orbyte").join("webview");
-    let l2 = log.clone();
     let mut app = App {
         proxy,
         log,
         web: None,
-        pop_context: WebContext::new(Some(pages_of(&profiles.active))),
         context: WebContext::new(Some(web_data)),
         window: None,
         studio: None,
@@ -364,7 +393,7 @@ pub fn run() {
         posting: Default::default(), signing: Default::default(),
         keys: GlobalHotKeyManager::new().ok(),
         bound: HashMap::new(),
-        latest: load_studio(&l2),
+        latest,
         dirty: None,
         commands: Arc::new(Mutex::new(read_commands().unwrap_or_default())),
         pages: None,
@@ -373,9 +402,16 @@ pub fn run() {
         live: Default::default(),
         glance: Arc::new(Mutex::new("{}".into())),
         pops: vec![],
+        desk: None,
         docks: HashMap::new(),
+        stand: None,
+        held: Default::default(),
+        emotes: Default::default(),
+        small: None,
+        small_at: None,
         asleep: false,
         falls: vec![],
+        maxed: false,
         began: [None; 2],
         paused: false,
         marks: Default::default(),
@@ -387,6 +423,7 @@ pub fn run() {
         obs_site: None,
         session: json!({}),
         crashed,
+        direct_off,
         fresh: None,
     };
     backup(&app.latest);
@@ -399,7 +436,7 @@ fn read_commands() -> Option<String> {
     Some(String::from_utf8_lossy(&d).trim_start_matches('\u{feff}').replace("\r\n", "\n"))
 }
 
-fn mime(p: &str) -> &'static str {
+pub fn mime(p: &str) -> &'static str {
     match p.rsplit('.').next() {
         Some("html") => "text/html; charset=utf-8",
         Some("js") => "text/javascript; charset=utf-8",
@@ -431,11 +468,12 @@ impl ApplicationHandler<Ev> for App {
                 return el.exit();
             }
         };
-        let size = win.inner_size();
         let hwnd = match win.window_handle().map(|h| h.as_raw()) {
             Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
             _ => return el.exit(),
         };
+        crate::frame::bare(hwnd, true);
+        let size = win.inner_size();
         let p = self.proxy.clone();
         let emit = Box::new(move |v| {
             let _ = p.send_event(Ev::Emit(v));
@@ -465,7 +503,7 @@ impl ApplicationHandler<Ev> for App {
         self.load_sting(false);
         self.watch();
         self.pages = Some(Web::start(self.log.clone()));
-        for f in ["twitch", "streamelements", "kick", "youtube"] {
+        for f in ["chat", "twitch", "streamelements", "kick", "youtube"] {
             self.feed(f);
         }
         self.remote();
@@ -487,9 +525,24 @@ impl ApplicationHandler<Ev> for App {
             }
             return;
         }
+        if let Some(d) = self.desk.as_mut().filter(|d| d.win.id() == id) {
+            match e {
+                WindowEvent::Resized(s) if s.width > 0 && s.height > 0 => d.resized(s),
+                WindowEvent::CloseRequested => self.desk = None,
+                _ => {}
+            }
+            return;
+        }
         match e {
             // Minimizing reports a size of zero. Passing that on would rebuild the whole layout twice.
-            WindowEvent::Resized(s) if s.width > 0 && s.height > 0 => self.resize(s),
+            WindowEvent::Resized(s) if s.width > 0 && s.height > 0 => {
+                self.resize(s);
+                let max = self.window.as_ref().is_some_and(|w| w.is_maximized());
+                if max != self.maxed {
+                    self.maxed = max;
+                    self.send(json!({ "t": "win", "max": max }));
+                }
+            }
             WindowEvent::Focused(true) => {
                 // Back in view at once, without waiting for the next check.
                 if let Some(s) = &self.studio {
@@ -503,13 +556,7 @@ impl ApplicationHandler<Ev> for App {
                     let _ = w.focus();
                 }
             }
-            WindowEvent::CloseRequested => {
-                if self.studio.as_ref().is_some_and(|s| s.is_live() || s.is_recording()) {
-                    self.send(json!({ "t": "confirm_close" }));
-                } else {
-                    self.quit(el);
-                }
-            }
+            WindowEvent::CloseRequested => self.close(el),
             _ => {}
         }
     }
@@ -517,6 +564,7 @@ impl ApplicationHandler<Ev> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, e: Ev) {
         match e {
             Ev::Emit(v) => self.send(v),
+            Ev::Stand(v) => self.stand_hears(&v),
             Ev::Key(id) => {
                 if let Some((_, a)) = self.bound.get(&id) {
                     self.send(json!({ "t": "hotkey", "a": a }));
@@ -527,8 +575,45 @@ impl ApplicationHandler<Ev> for App {
             Ev::Gone(who, all) => self.gone(who, all),
             Ev::Rebuild(n) => self.rebuild(n),
             Ev::Rest => {
-                if let (Some(w), true) = (&self.web, self.asleep) {
-                    let _ = w.set_memory_usage_level(MemoryUsageLevel::Low);
+                if self.asleep && self.stand.is_none() {
+                    self.memory(MemoryUsageLevel::Low);
+                    if self.web.is_some() && self.held.borrow().is_none() {
+                        // Its answer decides: it stays if it's in the middle of something.
+                        self.to_page(&json!({ "t": "leave" }));
+                        *self.held.borrow_mut() = Some((vec![], 0));
+                    }
+                }
+            }
+            // In view, but you're in something else.
+            Ev::Ipc(v) if v["t"] == "still" => {
+                if !self.asleep {
+                    self.memory(if v["on"] == true { MemoryUsageLevel::Low } else { MemoryUsageLevel::Normal });
+                }
+            }
+            Ev::Ipc(v) if v["t"] == "stay" => self.page_stays(false),
+            Ev::Ipc(v) if v["t"] == "left" => {
+                if !self.asleep || self.held.borrow().is_none() {
+                    self.page_stays(true); // you came back just now
+                } else {
+                    self.stand = Some(StandIn::new(&self.latest["S"], v["k"].clone(), &self.emotes.borrow()));
+                    self.web = None;
+                    (self.log)("Nobody is looking, so the interface closed. The engine carries on for it".into());
+                    let waiting = self.held.borrow_mut().take().unwrap_or_default().0;
+                    waiting.iter().for_each(|m| self.stand_hears(m));
+                }
+            }
+            Ev::Ipc(v) if v["t"] == "here" => self.page_back(),
+            Ev::Ipc(v) if v["t"] == "win" => self.bar(el, v["a"].as_str().unwrap_or("")),
+            Ev::Ipc(v) if v["t"] == "editor" => {
+                if let Err(m) = self.editor(el, &v) {
+                    self.send(json!({ "t": "toast", "m": m }));
+                }
+            }
+            Ev::Ipc(v) if v["t"] == "mini" => self.mini(v["on"] == true, v["w"].as_f64().unwrap_or(560.0), v["h"].as_f64().unwrap_or(44.0)),
+            Ev::Desk(v) => self.desk_ask(&v),
+            Ev::ToDesk(v) => {
+                if let Some(d) = &self.desk {
+                    d.send(v);
                 }
             }
             Ev::Ipc(v) if v["t"] == "popout" => {
@@ -551,6 +636,32 @@ impl ApplicationHandler<Ev> for App {
 }
 
 impl App {
+    fn close(&mut self, el: &ActiveEventLoop) {
+        if self.studio.as_ref().is_some_and(|s| s.is_live() || s.is_recording()) {
+            self.send(json!({ "t": "confirm_close" }));
+        } else {
+            self.quit(el);
+        }
+    }
+    /// The interface draws the window's buttons in its own bar. This is what they do.
+    fn bar(&mut self, el: &ActiveEventLoop, what: &str) {
+        let Some(w) = &self.window else { return };
+        match what {
+            "min" => w.set_minimized(true),
+            "max" => w.set_maximized(!w.is_maximized()),
+            "close" => self.close(el),
+            // From here Windows moves or resizes the window itself, so snapping works as in any app.
+            "move" if crate::frame::held() => drop(w.drag_window()),
+            "top" if crate::frame::held() => drop(w.drag_resize_window(winit::window::ResizeDirection::North)),
+            "menu" => {
+                let mut at = Default::default();
+                if let (Ok(o), Ok(())) = (w.inner_position(), unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) }) {
+                    w.show_window_menu(PhysicalPosition::new(at.x - o.x, at.y - o.y));
+                }
+            }
+            _ => {}
+        }
+    }
     /// The interface: one page that fills the window.
     fn make_page(&mut self, win: &Window) -> wry::Result<WebView> {
         let boot = self.boot.clone();
@@ -559,8 +670,7 @@ impl App {
             .with_bounds(Rect { position: PhysicalPosition::new(0, 0).into(), size: win.inner_size().into() })
             .with_transparent(true)
             .with_devtools(cfg!(debug_assertions))
-            // The first part is wry's own default. The rest keeps timers right while the interface sleeps.
-            .with_additional_browser_args("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,IntensiveWakeUpThrottling,CalculateNativeWinOcclusion --disable-background-timer-throttling --disable-renderer-backgrounding --disable-extensions --disable-component-update")
+            .with_additional_browser_args(BROWSER)
             .with_custom_protocol("orbyte".into(), move |_, req| {
                 let path = req.uri().path().trim_start_matches('/');
                 let path = if path.is_empty() { "index.html" } else { path };
@@ -624,13 +734,23 @@ impl App {
     /// Brings a page back. Streams and recordings run in Orbyte itself, so they carry on meanwhile.
     fn gone(&mut self, who: Who, all: bool) {
         match who {
+            // It was only just coming back, and the stand-in still has everything.
+            Who::Main if self.stand.is_some() => {
+                self.web = None;
+                self.later(Ev::Rebuild(0));
+            }
             Who::Main => {
+                *self.held.borrow_mut() = None;
                 self.falls.retain(|t| t.elapsed() < Duration::from_secs(120));
                 self.falls.push(Instant::now());
                 if self.falls.len() > 4 {
                     (self.log)("The interface keeps stopping".into());
                     let busy = self.studio.as_ref().is_some_and(|s| s.is_live() || s.is_recording());
                     if self.falls.len() == 5 {
+                        // Without the interface there's no bar, so Windows' own comes back to close with.
+                        if let Some(RawWindowHandle::Win32(h)) = self.window.as_ref().and_then(|w| w.window_handle().ok()).map(|h| h.as_raw()) {
+                            crate::frame::bare(h.hwnd.get(), false);
+                        }
                         let d = rfd::MessageDialog::new().set_title("Orbyte").set_description(if busy { "Orbyte's window keeps having a problem. Your stream or recording is still running. Close this message and then Orbyte when you're ready to stop." } else { "Orbyte's window keeps having a problem. Restart Orbyte. If that doesn't help, restart your PC." });
                         match &self.window { Some(w) => d.set_parent(w).show(), None => d.show() };
                     }
@@ -643,6 +763,11 @@ impl App {
                 } else if let Some(w) = &self.web {
                     let _ = w.reload();
                 }
+            }
+            // Only the editor closes. What it was saving leaves no half file.
+            Who::Desk => {
+                self.desk = None;
+                self.send(json!({ "t": "toast", "m": "The clip editor had a problem and closed. Your clips are safe." }));
             }
             Who::Dock(_) if all => {
                 self.docks.clear();
@@ -664,6 +789,7 @@ impl App {
         });
     }
     fn rebuild(&mut self, tries: u8) {
+        self.mini(false, 0.0, 0.0); // the new page starts as the full window
         let Some(win) = self.window.take() else { return };
         let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Orbyte").join("webview");
         self.context = WebContext::new(Some(dir));
@@ -694,6 +820,83 @@ impl App {
         self.back = Value::Null;
     }
     fn send(&self, v: Value) {
+        if let (Some(d), true) = (&self.desk, v["t"] == "live") {
+            d.send(json!({ "t": "live", "on": v["on"] }));
+        }
+        if v["t"] == "emotes" {
+            *self.emotes.borrow_mut() = v.clone();
+        }
+        if self.stand.is_some() {
+            // One at a time and in order: what it does can lead to more messages.
+            let _ = self.proxy.send_event(Ev::Stand(v));
+            return;
+        }
+        let mut late = false;
+        if let Some((l, n)) = self.held.borrow_mut().as_mut() {
+            // A page that doesn't answer is stuck or still starting. Let it be.
+            *n += (v["t"] == "status") as u8;
+            late = *n > 5;
+            l.push(v.clone());
+            if !late {
+                return;
+            }
+        }
+        if late {
+            return self.page_stays(true);
+        }
+        self.to_page(&v);
+    }
+    /// The page isn't leaving after all. `left` means it had already stopped.
+    fn page_stays(&self, left: bool) {
+        let waiting = self.held.borrow_mut().take().unwrap_or_default().0;
+        if left {
+            self.to_page(&json!({ "t": "unleave" }));
+        }
+        waiting.iter().for_each(|m| self.to_page(m));
+    }
+    fn stand_hears(&mut self, v: &Value) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis() as u64);
+        let Some(s) = &mut self.stand else { return self.send(v.clone()) };
+        let mut did = s.hear(v, now);
+        if v["t"] == "status" {
+            let more = s.tick(now); // comes once a second
+            did.out.extend(more.out);
+            did.wake |= more.wake;
+        }
+        self.do_for_page(did.out);
+        if did.wake {
+            self.reopen();
+        }
+    }
+    /// What the page would have asked for itself.
+    fn do_for_page(&mut self, l: Vec<Value>) {
+        for mut v in l {
+            if v["t"] == "state" {
+                v["docks"] = self.latest["docks"].clone();
+            }
+            if let Err(m) = self.ipc(&v) {
+                (self.log)(format!("{}: {m}", v["t"]));
+                self.send(json!({ "t": "toast", "m": m }));
+            }
+        }
+    }
+    /// Opens the page again. The stand-in carries on until the page says it's there.
+    fn reopen(&mut self) {
+        if self.stand.is_some() && self.web.is_none() {
+            self.rebuild(0);
+        }
+    }
+    fn page_back(&mut self) {
+        let Some(s) = self.stand.take() else { return };
+        let (k, did) = s.finish();
+        self.do_for_page(did.out);
+        self.to_page(&json!({ "t": "kept", "k": k, "saved": self.latest }));
+        let e = self.emotes.borrow().clone();
+        if !e.is_null() {
+            self.to_page(&e);
+        }
+    }
+    fn to_page(&self, v: &Value) {
         if let Some(w) = &self.web {
             // JSON is valid JavaScript apart from two line separators
             let s = v.to_string().replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
@@ -708,15 +911,54 @@ impl App {
             return;
         }
         self.asleep = on;
+        if !on {
+            self.reopen();
+        }
         if let Some(w) = &self.web {
-            if !on {
-                let _ = w.set_memory_usage_level(MemoryUsageLevel::Normal);
-            }
             let _ = w.set_visible(!on);
+        }
+        if !on {
+            self.memory(MemoryUsageLevel::Normal);
         }
         for d in self.docks.values() {
             let _ = d.view.set_visible(d.show && !on);
         }
+    }
+    /// Asks every page to hold on to less, or lets them have what they like. They keep working either way.
+    fn memory(&self, l: MemoryUsageLevel) {
+        for v in self.web.iter().chain(self.docks.values().map(|d| &d.view)).chain(self.pops.iter().map(|p| &p.1)) {
+            let _ = v.set_memory_usage_level(l);
+        }
+    }
+    /// The window as a small bar on top of everything, or back as it was.
+    fn mini(&mut self, on: bool, w: f64, h: f64) {
+        let Some(win) = &self.window else { return };
+        if on {
+            let first = self.small.is_none();
+            if first {
+                self.small = Some((win.inner_size(), win.outer_position().unwrap_or_default(), win.is_maximized()));
+                win.set_maximized(false);
+                win.set_min_inner_size(None::<PhysicalSize<u32>>);
+                win.set_resizable(false);
+                win.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
+            }
+            let _ = win.request_inner_size(LogicalSize::new(w.clamp(200.0, 1400.0), h.clamp(30.0, 1000.0)));
+            if let (true, Some(at)) = (first, self.small_at) {
+                win.set_outer_position(at);
+            }
+        } else if let Some((size, at, max)) = self.small.take() {
+            self.small_at = win.outer_position().ok();
+            win.set_window_level(winit::window::WindowLevel::Normal);
+            win.set_resizable(true);
+            win.set_min_inner_size(Some(LogicalSize::new(960, 620)));
+            let _ = win.request_inner_size(size);
+            win.set_outer_position(at);
+            win.set_maximized(max);
+        }
+        if let Some(s) = &self.studio {
+            s.shared.mini.store(on, Relaxed);
+        }
+        self.memory(if on { MemoryUsageLevel::Low } else { MemoryUsageLevel::Normal });
     }
     /// Is a mouse button down on one of our pages right now?
     fn clicking_page(&self) -> bool {
@@ -743,11 +985,16 @@ impl App {
         }
     }
     fn quit(&mut self, el: &ActiveEventLoop) {
+        if let Some(s) = self.stand.take() {
+            let did = s.finish().1;
+            self.do_for_page(did.out);
+        }
         if !self.latest.is_null() {
             save("studio.json", &self.latest);
         }
         self.feeds.drain().for_each(|f| f.1.abort());
         self.pops.clear();
+        self.desk = None;
         self.docks.clear();
         if let Some(p) = self.pages.take() {
             p.send(Msg::Quit);
@@ -806,7 +1053,9 @@ impl App {
         let win = self.window.as_ref().ok_or("Orbyte is still starting")?;
         // Each local page gets an address of its own, so docks can't read each other's saved data.
         let home = format!("dock://{id}.localhost/");
-        let mut b = WebViewBuilder::new_with_web_context(&mut self.pop_context)
+        let mut b = WebViewBuilder::new_with_web_context(&mut self.context)
+            .with_additional_browser_args(BROWSER)
+            .with_profile_name(docks_of(&self.profiles.active))
             .with_visible(false)
             .with_focused(false)
             .with_bounds(Rect { position: PhysicalPosition::new(0, 0).into(), size: PhysicalSize::new(10, 10).into() });
@@ -819,7 +1068,7 @@ impl App {
         } else {
             let (file, src) = (kind == "file", src.clone());
             if file && !std::path::Path::new(&src).is_file() {
-                return Err(format!("{src} isn't there any more. Pick the file again."));
+                return Err(format!("{src} isn't there anymore. Pick the file again."));
             }
             b = b.with_custom_protocol("dock".into(), move |_, req| {
                 let path = req.uri().path();
@@ -855,6 +1104,79 @@ impl App {
             }
         }
     }
+    /// Opens the clip editor, or brings it to the front.
+    fn editor(&mut self, el: &ActiveEventLoop, v: &Value) -> Result<(), String> {
+        let name = v["open"].as_str().unwrap_or("");
+        if let Some(d) = &self.desk {
+            d.win.set_minimized(false);
+            d.win.focus_window();
+            if !name.is_empty() {
+                d.send(json!({ "t": "open", "name": name }));
+            }
+            return Ok(());
+        }
+        let live = self.studio.as_ref().is_some_and(|s| s.is_live());
+        let yt = accounts::secret("youtube-signin").map(|_| if self.accounts.youtube_name.is_empty() { "your channel" } else { &self.accounts.youtube_name });
+        let about = json!({ "live": live, "yt": yt, "open": name, "key": v["key"], "colors": v["colors"] });
+        let d = crate::desk::Editor::start(el, &mut self.context, videos().join("Clips"), about, self.proxy.clone())?;
+        self.guard(&d.view, Who::Desk);
+        self.desk = Some(d);
+        Ok(())
+    }
+    fn desk_ask(&mut self, v: &Value) {
+        let Some(d) = &self.desk else { return };
+        let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        // Only clips in the clips folder, by their plain names.
+        let dir = videos().join("Clips");
+        let file = {
+            let n = text("name");
+            let p = dir.join(&n);
+            (!n.contains(['/', '\\', ':']) && n.to_lowercase().ends_with(".mp4") && p.is_file()).then_some(p)
+        };
+        match (text("a").as_str(), file) {
+            ("win", _) if v["w"] == "close" => self.desk = None,
+            ("win", _) => d.bar(&text("w")),
+            ("folder", Some(p)) => crate::desk::show(&p),
+            ("web", Some(p)) => {
+                crate::desk::show(&p);
+                crate::desk::upload_page(&text("site"));
+            }
+            ("link", _) if text("url").starts_with("https://youtu.be/") => open(&text("url")),
+            ("upstop", _) => d.stop.store(true, Relaxed),
+            ("upload", Some(p)) => {
+                let (y, tell, stop) = (self.youtube.clone(), self.proxy.clone(), d.stop.clone());
+                stop.store(false, Relaxed);
+                let (title, about, privacy) = (text("title"), text("about"), text("privacy"));
+                self.job(async move {
+                    // The sign-in is only held for a moment, so chat and titles carry on during the upload.
+                    let pass = match y.lock().await.as_mut() {
+                        Some(y) => y.pass().await,
+                        None => Err("Sign in to YouTube in Settings, Connections first".into()),
+                    };
+                    let (t2, last) = (tell.clone(), std::sync::Mutex::new(-1.0));
+                    let told = move |p: f64| {
+                        let mut l = last.lock().unwrap();
+                        if p - *l >= 0.01 {
+                            *l = p;
+                            let _ = t2.send_event(Ev::ToDesk(json!({ "t": "up", "p": p })));
+                        }
+                        !stop.load(Relaxed)
+                    };
+                    let r = match pass {
+                        Ok(u) => u.send(&p, &title, &about, &privacy, told).await,
+                        Err(e) => Err(e),
+                    };
+                    let _ = tell.send_event(Ev::ToDesk(match r {
+                        Ok((id, got)) => json!({ "t": "up", "id": id, "privacy": got, "asked": privacy }),
+                        Err(e) if e == "Upload stopped" => json!({ "t": "up" }),
+                        Err(e) => json!({ "t": "up", "error": e }),
+                    }));
+                    Ok(None)
+                });
+            }
+            _ => {}
+        }
+    }
     /// A page in its own window, for sites whose chat can't be read directly.
     fn popout(&mut self, el: &ActiveEventLoop, v: &Value) -> Result<(), String> {
         let (url, name) = (v["url"].as_str().unwrap_or(""), v["name"].as_str().unwrap_or("Web page"));
@@ -864,7 +1186,9 @@ impl App {
         let attr = Window::default_attributes().with_window_icon(logo(32)).with_taskbar_icon(logo(256)).with_title(name).with_inner_size(LogicalSize::new(420, 640)).with_window_level(if v["top"] == true { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
         let win = el.create_window(attr).map_err(|e| e.to_string())?;
         let size = win.inner_size();
-        let view = WebViewBuilder::new_with_web_context(&mut self.pop_context)
+        let view = WebViewBuilder::new_with_web_context(&mut self.context)
+            .with_additional_browser_args(BROWSER)
+            .with_profile_name(docks_of(&self.profiles.active))
             .with_bounds(Rect { position: PhysicalPosition::new(0, 0).into(), size: size.into() })
             .with_navigation_handler(|u| u.starts_with("https://") || u.starts_with("about:"))
             .with_new_window_req_handler(|u, _| {
@@ -891,6 +1215,12 @@ impl App {
             let _ = p.send_event(Ev::Emit(v));
         });
         let job = match name {
+            "chat" => {
+                if self.accounts.login.is_empty() {
+                    return;
+                }
+                rt.spawn(feeds::twitch_chat(self.accounts.login.clone(), feeds::TWITCH_CHAT, out))
+            }
             "twitch" if accounts::tokens().is_some() => {
                 let tw = self.twitch.clone();
                 rt.spawn(async move {
@@ -980,8 +1310,19 @@ impl App {
 
     /// Writes down what the interface starts from.
     fn set_boot(&self, live: bool) {
-        let b = json!({ "saved": self.latest, "accounts": self.accounts.public(), "version": env!("CARGO_PKG_VERSION"), "commands": read_commands(), "crashed": self.crashed, "updates": UPDATE.is_some(), "bench": load("bench.json"), "plugins": plugin_list()["l"], "camera": crate::camera::installed(), "profiles": self.profile_list(), "goLive": live, "back": self.back });
+        let b = json!({ "away": self.stand.is_some(), "saved": self.latest, "accounts": self.accounts.public(), "version": env!("CARGO_PKG_VERSION"), "commands": read_commands(), "crashed": self.crashed, "updates": UPDATE.is_some(), "bench": load("bench.json"), "plugins": plugin_list()["l"], "camera": crate::camera::installed(), "profiles": self.profile_list(), "goLive": live, "back": self.back, "max": self.maxed, "directOff": self.direct_off });
         *self.boot.lock().unwrap() = format!("window.__ORBYTE={b};");
+    }
+    /// The game a clip is of: the one picked in Controls, or else the captured window you're playing in.
+    fn playing(&self) -> String {
+        let s = &self.latest["S"];
+        if let Some(n) = s["game"]["name"].as_str().filter(|n| !n.trim().is_empty()) {
+            return n.into();
+        }
+        let Some((exe, title)) = capture::foreground() else { return String::new() };
+        let shown = s["scenes"].as_array().into_iter().flatten().flat_map(|c| c["src"].as_array().into_iter().flatten());
+        let ours = |t: &str| t.strip_prefix("win:").and_then(|t| t.split('|').next()).is_some_and(|e| e.eq_ignore_ascii_case(&exe));
+        if shown.filter_map(|x| x["target"].as_str()).any(ours) { title } else { String::new() }
     }
     fn profile_list(&self) -> Value {
         let list: Vec<Value> = self.profiles.list.iter().map(|p| {
@@ -1026,7 +1367,7 @@ impl App {
         }
         studio.end_live();
         self.live.store(false, Relaxed);
-        for f in ["twitch", "streamelements", "kick", "youtube"] {
+        for f in ["chat", "twitch", "streamelements", "kick", "youtube"] {
             if let Some(f) = self.feeds.remove(f) {
                 f.abort();
             }
@@ -1039,12 +1380,12 @@ impl App {
         }
         self.dirty = None;
         self.pops.clear();
+        self.desk = None;
         self.docks.clear();
         accounts::use_profile(id);
         self.profiles.active = id.into();
         save(PROFILES, &serde_json::to_value(&self.profiles).unwrap_or_default());
         drop(held);
-        self.pop_context = WebContext::new(Some(pages_of(id)));
         self.accounts = serde_json::from_value::<Accounts>(load("accounts.json")).unwrap_or_default().ready();
         self.twitch = Arc::new(tokio::sync::Mutex::new(accounts::tokens().map(|t| Twitch::new(reqwest::Client::new(), self.accounts.client_id.clone(), t))));
         self.youtube = Arc::new(tokio::sync::Mutex::new(accounts::login("youtube-signin").map(YouTube::new)));
@@ -1061,7 +1402,7 @@ impl App {
         if let Some(w) = &self.web {
             w.reload().map_err(|e| e.to_string())?;
         }
-        for f in ["twitch", "streamelements", "kick", "youtube"] {
+        for f in ["chat", "twitch", "streamelements", "kick", "youtube"] {
             self.feed(f);
         }
         (self.log)(format!("Switched to profile {id}"));
@@ -1254,14 +1595,22 @@ impl App {
             "clip" => {
                 let (secs, speed, play) = (v["secs"].as_u64().unwrap_or(30).clamp(3, 60), v["speed"].as_f64().unwrap_or(1.0), v["play"] == true);
                 // Writing the file takes a moment, so it happens off the interface's thread.
-                let (sh, tx) = (studio.shared.clone(), studio.video.clone());
+                let (sh, tx, tell) = (studio.shared.clone(), studio.video.clone(), self.proxy.clone());
+                let game = self.playing();
                 self.job(async move {
-                    let base = videos().join("Clips").join(format!("{}.mp4", stamp().replace("Orbyte", if play { "Replay" } else { "Clip" })));
-                    let files = tokio::task::spawn_blocking(move || crate::studio::clip(&sh, base, secs)).await.map_err(|e| e.to_string())??;
+                    let files = tokio::task::spawn_blocking(move || {
+                        // One at a time, so two clips in a row don't pick the same name.
+                        static NAMING: Mutex<()> = Mutex::new(());
+                        let _one = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+                        let (dir, t) = (videos().join("Clips"), local());
+                        let name = orbyte_core::clip::title((t.wYear, t.wMonth, t.wDay), &game, play, &dir);
+                        crate::studio::clip(&sh, dir.join(name), secs)
+                    }).await.map_err(|e| e.to_string())??;
                     let first = files.iter().flatten().next().map(|p| p.to_string_lossy().to_string());
                     if play {
                         let _ = tx.send(VideoMsg::Replay(Some((files, speed))));
                     }
+                    let _ = tell.send_event(Ev::ToDesk(json!({ "t": "clips" })));
                     Ok(Some(json!({ "t": "clip", "play": play, "path": first })))
                 });
             }
@@ -1350,6 +1699,7 @@ impl App {
                 self.accounts.login = text("login");
                 self.accounts_changed();
                 self.feed("twitch");
+                self.feed("chat");
             }
             "signout" => {
                 accounts::set_tokens(None)?;
@@ -1357,6 +1707,7 @@ impl App {
                     f.abort();
                 }
                 self.accounts.login = String::new();
+                self.feed("chat"); // stops it
                 let tw = self.twitch.clone();
                 self.job(async move {
                     *tw.lock().await = None;
@@ -1476,6 +1827,7 @@ impl App {
                 match src.as_str() {
                     "kick" => {
                         self.accounts.kick_room = if value.is_empty() { None } else { Some(feeds::kick_room(&value).ok_or("That doesn't have a chat number in it. Copy the whole page Kick shows you.")?) };
+                        self.accounts.kick_badges = value.contains("\"subscriber_badges\"").then(|| feeds::kick_subs(&value));
                         self.accounts_changed();
                         self.feed("kick");
                     }
@@ -1759,7 +2111,8 @@ impl App {
                 accounts::forget(&id, &a);
                 // remove() has checked that this isn't "main", whose home is the whole Orbyte folder.
                 let _ = std::fs::remove_dir_all(home_of(&id));
-                let _ = std::fs::remove_dir_all(pages_of(&id));
+                let _ = std::fs::remove_dir_all(pages_of(&id)); // from before docks shared the browser
+                let _ = std::fs::remove_dir_all(PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Orbyte").join("webview").join("EBWebView").join(docks_of(&id)));
                 self.profiles_changed();
             }
             "pick_dock" => {
@@ -1922,6 +2275,21 @@ impl App {
                     self.send(json!({ "t": "obs_key", "id": id }));
                 }
             }
+            // Finished stream reports, newest last. They live in their own file so settings stay small.
+            "report_add" => {
+                let r = v["r"].clone();
+                if r["at"].is_u64() {
+                    let mut l = load("reports.json").as_array().cloned().unwrap_or_default();
+                    l.retain(|x| x["at"] != r["at"]);
+                    l.push(r);
+                    let extra = l.len().saturating_sub(100);
+                    save("reports.json", &Value::from(l.split_off(extra)));
+                }
+            }
+            "reports" => {
+                let l = load("reports.json");
+                self.send(json!({ "t": "reports", "l": if l.is_array() { l } else { json!([]) } }));
+            }
             "bench" => self.send(json!({ "t": "bench", "b": load("bench.json") })),
             "backups" => {
                 let l: Vec<String> = backups().iter().filter_map(|p| Some(p.file_stem()?.to_string_lossy().to_string())).collect();
@@ -2031,6 +2399,7 @@ impl App {
         s.rt.spawn(async move {
             let (mut cpu, mut frames, mut front, mut beat) = (Cpu::default(), 0, None, 0u32);
             let mut adapt: [Adapt; 2] = Default::default();
+            let (mut ease, mut missed) = (orbyte_core::lean::Ease::default(), 0);
             let mut plugs = 0u64;
             let (mut own, mut used, mut room, mut pc) = (Own::default(), (0, 0), 0, None::<f64>);
             let (mut behind, mut slept) = (0u8, 0u32);
@@ -2055,7 +2424,7 @@ impl App {
                 }
                 // Giving memory back makes the first seconds after waking slow, so wait until you've really left.
                 slept = if covered { slept.saturating_add(1) } else { 0 };
-                if slept == 120 {
+                if slept > 0 && slept % 120 == 0 {
                     let _ = p.send_event(Ev::Rest);
                 }
                 let now = capture::foreground();
@@ -2076,7 +2445,7 @@ impl App {
                     let pages = sh.state.read().unwrap().pages();
                     for p in pages {
                         let Some(f) = crate::web::file_of(&p) else { continue };
-                        sh.problem(&p.id, (!f.is_file()).then(|| "The HTML file isn't there any more. Pick it again in Source settings.".into()));
+                        sh.problem(&p.id, (!f.is_file()).then(|| "The HTML file isn't there anymore. Pick it again in Source settings.".into()));
                     }
                 }
                 if beat % 20 == 2 {
@@ -2128,6 +2497,14 @@ impl App {
                 };
                 let recs: Vec<String> = sh.tracks.iter().filter_map(|t| t.lock().unwrap().rec.as_ref().and_then(|r| r.error.clone())).collect();
                 let f = sh.drawn.load(Relaxed);
+                let gone = sh.missed.load(Relaxed);
+                let busy = sh.state.read().unwrap().first && sh.tracks.iter().any(|t| t.lock().unwrap().busy());
+                let level = ease.step(busy, gone.saturating_sub(missed), f - frames);
+                missed = gone;
+                if sh.ease.swap(level, Relaxed) != level {
+                    (sh.log)(format!("Graphics card is full: stepping back to level {level}"));
+                    let _ = p.send_event(Ev::Emit(json!({ "t": "ease", "level": level })));
+                }
                 if beat % 4 == 0 {
                     used = own.look();
                 }
@@ -2152,7 +2529,7 @@ impl App {
 }
 
 /// Orbyte's own icon, which the build puts inside the program.
-fn logo(size: u32) -> Option<Icon> {
+pub fn logo(size: u32) -> Option<Icon> {
     Icon::from_resource(1, Some(PhysicalSize::new(size, size))).or_else(|_| Icon::from_resource(1, None)).ok()
 }
 
@@ -2294,25 +2671,35 @@ async fn sign_in(id: String, slot: Arc<tokio::sync::Mutex<Option<Twitch>>>, p: E
 
 /// What Orbyte itself uses, counting the browser processes that draw its interface and pages.
 #[derive(Default)]
-struct Own {
+pub struct Own {
     spent: HashMap<u32, u64>,
     at: Option<Instant>,
 }
 impl Own {
     /// (tenths of a percent of the whole processor, memory in MB)
     fn look(&mut self) -> (u32, u64) {
+        self.of(None).map_or((0, 0), |x| (x.0, x.1))
+    }
+    /// The same for any program by its file name, and everything it started. None if it isn't running.
+    pub fn of(&mut self, exe: Option<&str>) -> Option<(u32, u64, Vec<u32>)> {
         let mut all: Vec<(u32, u32)> = vec![];
+        let mut mine = if exe.is_none() { vec![std::process::id()] } else { vec![] };
         unsafe {
-            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return (0, 0) };
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return None };
             let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
             let mut ok = Process32FirstW(snap, &mut e).is_ok();
             while ok {
                 all.push((e.th32ProcessID, e.th32ParentProcessID));
+                if exe.is_some_and(|x| capture::wide(&e.szExeFile).eq_ignore_ascii_case(x)) {
+                    mine.push(e.th32ProcessID);
+                }
                 ok = Process32NextW(snap, &mut e).is_ok();
             }
             let _ = windows::Win32::Foundation::CloseHandle(snap);
         }
-        let mut mine = vec![std::process::id()];
+        if mine.is_empty() {
+            return None;
+        }
         let mut i = 0;
         while i < mine.len() {
             let kids: Vec<u32> = all.iter().filter(|x| x.1 == mine[i] && !mine.contains(&x.0)).map(|x| x.0).collect();
@@ -2321,7 +2708,7 @@ impl Own {
         }
         let (mut ram, mut spent, mut now) = (0, 0, HashMap::new());
         let n = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
-        for pid in mine {
+        for &pid in &mine {
             unsafe {
                 let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { continue };
                 let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
@@ -2340,7 +2727,7 @@ impl Own {
         self.spent = now;
         let wall = self.at.replace(Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f64());
         let cores = std::thread::available_parallelism().map_or(1, |c| c.get()) as f64;
-        (if wall > 0.0 { (spent as f64 / 1e7 / wall / cores * 1000.0) as u32 } else { 0 }, ram >> 20)
+        Some((if wall > 0.0 { (spent as f64 / 1e7 / wall / cores * 1000.0) as u32 } else { 0 }, ram >> 20, mine))
     }
 }
 

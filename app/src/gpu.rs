@@ -1,8 +1,8 @@
 //! Direct3D 11: draws sources into each output picture and shows the live preview.
-use orbyte_core::look::{Consts, plain};
+use orbyte_core::look::{Consts, Look, plain};
 use orbyte_core::state::Quad;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, RECT};
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -45,6 +45,8 @@ pub struct Gpu {
     pub mgr: Option<IMFDXGIDeviceManager>,
     /// Goes up whenever a picture changes, so an unchanged scene isn't drawn again.
     pub stamp: AtomicU64,
+    /// Take more care when making a picture smaller. The preview never does: it's only for you.
+    pub sharp: AtomicBool,
 }
 
 /// Ask Windows to finish our small jobs promptly even while a game keeps the graphics card full.
@@ -70,6 +72,11 @@ fn manager(dev: &ID3D11Device) -> Option<IMFDXGIDeviceManager> {
         m.ResetDevice(dev, token).ok()?;
         Some(m)
     }
+}
+
+/// Is this source's picture there, with no see-through parts?
+pub fn solid(q: &Quad, pics: &HashMap<String, Pic>) -> bool {
+    q.kind == "bg" || pics.get(if q.target.is_empty() { &q.source } else { &q.target }).is_some_and(|p| p.opaque)
 }
 
 pub fn color(hex: &str) -> [f32; 4] {
@@ -126,7 +133,7 @@ impl Gpu {
             dev.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: size_of::<Consts>() as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut cb))?;
             priority(&dev);
             let mgr = manager(&dev);
-            Ok(Gpu { mgr, stamp: AtomicU64::new(1), dev, ctx, vs: vs.unwrap(), ps: ps.unwrap(), smp: smp.unwrap(), blend: blend.unwrap(), raster: raster.unwrap(), cb: cb.unwrap() })
+            Ok(Gpu { mgr, stamp: AtomicU64::new(1), sharp: AtomicBool::new(true), dev, ctx, vs: vs.unwrap(), ps: ps.unwrap(), smp: smp.unwrap(), blend: blend.unwrap(), raster: raster.unwrap(), cb: cb.unwrap() })
         }
     }
 
@@ -138,6 +145,11 @@ impl Gpu {
             let desc = self.dev.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()).and_then(|a| a.GetDesc());
             desc.map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string()).unwrap_or_default()
         }
+    }
+
+    /// Who made the graphics card: 0x10de is NVIDIA, 0x1002 AMD, 0x8086 Intel.
+    pub fn vendor(&self) -> u32 {
+        unsafe { self.dev.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()).and_then(|a| a.GetDesc()).map_or(0, |d| d.VendorId) }
     }
 
     pub fn texture(&self, w: u32, h: u32, bind: u32, data: Option<&[u8]>) -> Result<ID3D11Texture2D> {
@@ -211,7 +223,7 @@ impl Gpu {
         let size = (t.pic.w, t.pic.h);
         let px = (size.0 as f32, size.1 as f32);
         self.begin(&t.rtv, size.0, size.1, [0.0, 0.0, 0.0, 1.0]);
-        for q in quads {
+        for (q, _) in quads.iter().zip(orbyte_core::lean::buried(quads, |q| solid(q, pics))).filter(|x| !x.1) {
             let (solid, frame) = ((q.kind == "bg").then(|| color(&q.hue)), q.kind == "frame");
             let pic = if solid.is_some() || frame { None } else { Some(pics.get(if q.target.is_empty() { &q.source } else { &q.target })) };
             let pic = match pic {
@@ -220,7 +232,8 @@ impl Gpu {
                 None => None,
             };
             let solid = solid.or(frame.then_some([0.0, 0.0, 0.0, 1.0]));
-            let k = q.look.consts(px, q.rect, solid, pic.map(|p| (p.w as f32 / p.h.max(1) as f32, p.opaque, p.premul)), frame, q.mask);
+            let mut k = q.look.consts(px, q.rect, solid, pic.map(|p| (p.w as f32 / p.h.max(1) as f32, p.opaque, p.premul)), frame, q.mask);
+            k[13][3] = self.sharp.load(Relaxed) as u8 as f32;
             self.put(size, &k, q.clip, pic);
         }
     }
@@ -294,6 +307,28 @@ pub struct Layout {
     pub pv: [f32; 4],
     pub bg: String,
     pub fill: String,
+    /// The boxes the sound meters sit in, back to front. The page is see-through there.
+    pub wells: Vec<Well>,
+    pub meters: Vec<Meter>,
+    /// The part of the list you can see right now.
+    pub list: [f32; 4],
+    /// Bar, louder, too loud, empty, gaps, mark.
+    pub ink: [String; 6],
+    /// The page draws the meters itself, so it needs to hear how loud everything is.
+    pub levels: bool,
+}
+#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Well {
+    pub r: [f32; 4],
+    pub rad: f32,
+    pub c: String,
+}
+#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Meter {
+    pub id: String,
+    pub r: [f32; 4],
+    /// Muted, or not in this scene.
+    pub dim: bool,
 }
 
 /// The window's own surface, underneath the see-through interface.
@@ -315,7 +350,7 @@ impl Preview {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 3, // one on screen, one waiting, one to draw in: drawing never has to wait
                 Scaling: DXGI_SCALING_NONE,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, // lets us say which part changed
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                 ..Default::default()
             };
@@ -325,12 +360,16 @@ impl Preview {
         }
     }
 
-    pub fn draw(&mut self, g: &Gpu, size: (u32, u32), at: &Layout, show: &[([f32; 4], Option<&Pic>)]) -> Result<()> {
+    /// `level` says how far each meter reaches. `only` is what changed since last time: the pictures, the meters
+    /// or both. Windows then puts just that part of the window together again.
+    pub fn draw(&mut self, g: &Gpu, size: (u32, u32), at: &Layout, show: &[([f32; 4], Option<&Pic>)], level: &dyn Fn(&str) -> (f32, f32), only: Option<(bool, bool)>) -> Result<()> {
         if size.0 == 0 || size.1 == 0 {
             return Ok(()); // minimized
         }
         unsafe {
+            let mut only = only;
             if size != self.size {
+                only = None;
                 self.rtv = None;
                 g.ctx.OMSetRenderTargets(None, None);
                 self.chain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
@@ -339,6 +378,7 @@ impl Preview {
             if self.rtv.is_none() {
                 let b: ID3D11Texture2D = self.chain.GetBuffer(0)?;
                 g.dev.CreateRenderTargetView(&b, None, Some(&mut self.rtv))?;
+                only = None;
             }
             g.begin(self.rtv.as_ref().unwrap(), size.0, size.1, color(&at.bg));
             let rel = |r: [f32; 4]| [r[0] / size.0 as f32, r[1] / size.1 as f32, r[2] / size.0 as f32, r[3] / size.1 as f32];
@@ -348,6 +388,61 @@ impl Preview {
                 for &(r, pic) in show {
                     if let (true, Some(pic)) = (r[2] > 0.0, pic) {
                         g.quad(size, rel(r), p, [0.0, 0.0, 1.0, 1.0], Some(pic), [1.0; 4]);
+                    }
+                }
+            }
+            let px = (size.0 as f32, size.1 as f32);
+            let look = |rad: f32, r: [f32; 4]| Look { shape: orbyte_core::look::Shape::Round, r: 200.0 * rad / r[2].min(r[3]).max(1.0), ..Default::default() };
+            for w in at.wells.iter().filter(|w| w.r[2] > 0.0) {
+                let r = rel(w.r);
+                g.put(size, &look(w.rad, w.r).consts(px, r, Some(color(&w.c)), None, false, None), r, None);
+            }
+            for m in at.meters.iter().filter(|m| m.r[2] > 0.0) {
+                let (n, top) = level(&m.id);
+                let [x, y, w, h] = m.r;
+                let pill = Some(orbyte_core::look::Mask { rect: rel(m.r), shape: orbyte_core::look::Shape::Round, r: 100.0 });
+                let part = |from: f32, to: f32, ink: usize, a: f32| {
+                    if to > from {
+                        let r = rel([x + from * w, y, (to - from) * w, h]);
+                        let mut c = color(&at.ink[ink]);
+                        c[3] = a;
+                        // Never past the edge of the list while it's scrolled.
+                        let (t, b) = (y.max(at.list[1]), (y + h).min(at.list[1] + at.list[3]));
+                        if b > t {
+                            g.put(size, &Look::default().consts(px, r, Some(c), None, false, pill), rel([x, t, w, b - t]), None);
+                        }
+                    }
+                };
+                let a = if m.dim { 0.2 } else { 1.0 };
+                part(0.0, 1.0, 3, 1.0);
+                part(0.0, n.min(0.625), 0, a);
+                part(0.625, n.min(0.83), 1, a);
+                part(0.83, n, 2, a);
+                part(0.625 - 1.0 / w, 0.625 + 1.0 / w, 4, 1.0);
+                part(0.83 - 1.0 / w, 0.83 + 1.0 / w, 4, 1.0);
+                if top >= 0.03 {
+                    part(top.min(1.0 - 2.0 / w), (top + 2.0 / w).min(1.0), 5, 1.0);
+                }
+            }
+            if let Some((pictures, meters)) = only {
+                let mut l: Vec<RECT> = vec![];
+                let mut add = |r: [f32; 4]| {
+                    let (x0, y0) = (r[0].floor().clamp(0.0, px.0) as i32, r[1].floor().clamp(0.0, px.1) as i32);
+                    let (x1, y1) = ((r[0] + r[2]).ceil().clamp(0.0, px.0) as i32, (r[1] + r[3]).ceil().clamp(0.0, px.1) as i32);
+                    if x1 > x0 && y1 > y0 {
+                        l.push(RECT { left: x0, top: y0, right: x1, bottom: y1 });
+                    }
+                };
+                if pictures {
+                    show.iter().for_each(|s| add(s.0));
+                }
+                if meters {
+                    at.meters.iter().for_each(|m| add(m.r));
+                }
+                if !l.is_empty() {
+                    let p = DXGI_PRESENT_PARAMETERS { DirtyRectsCount: l.len() as u32, pDirtyRects: l.as_mut_ptr(), ..Default::default() };
+                    if self.chain.Present1(0, DXGI_PRESENT(0), &p).is_ok() {
+                        return Ok(());
                     }
                 }
             }

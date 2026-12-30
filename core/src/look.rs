@@ -1,4 +1,4 @@
-//! How a source is dressed up: shape, border, glow, crop, colour and green screen. This works out
+//! How a source is dressed up: shape, border, glow, crop, color and green screen. This works out
 //! the numbers; `scene.hlsl` in the app draws them.
 use serde::{Deserialize, Deserializer};
 
@@ -34,11 +34,11 @@ pub struct Look {
     pub rot: f32,
     /// Opacity, percent.
     pub op: f32,
-    /// Border width and colour.
+    /// Border width and color.
     pub bw: f32,
     #[serde(deserialize_with = "color")]
     pub bc: [f32; 3],
-    /// Glow or shadow: size, strength (percent), offset, colour.
+    /// Glow or shadow: size, strength (percent), offset, color.
     pub gs: f32,
     pub ga: f32,
     pub ox: f32,
@@ -52,7 +52,7 @@ pub struct Look {
     pub co: f32,
     pub sa: f32,
     pub hu: f32,
-    /// Green screen: on, colour, how much to remove, soft edge, spill.
+    /// Green screen: on, color, how much to remove, soft edge, spill.
     pub key: bool,
     #[serde(deserialize_with = "color")]
     pub kc: [f32; 3],
@@ -78,7 +78,7 @@ pub struct Mask {
 /// The shader's settings, in the order `scene.hlsl` lists them.
 pub type Consts = [[f32; 4]; 14];
 
-/// A plain picture or colour. `rect` is 0..1 of the output.
+/// A plain picture or color. `rect` is 0..1 of the output.
 pub fn plain(size: (f32, f32), rect: [f32; 4], uv: [f32; 4], tint: [f32; 4], mode: [f32; 3]) -> Consts {
     let mut c = [[0.0; 4]; 14];
     let (w, h) = (rect[2] * size.0 / 2.0, rect[3] * size.1 / 2.0);
@@ -112,7 +112,7 @@ impl Look {
         self.shape == Shape::Rect && self.bw <= 0.0 && (self.gs <= 0.0 || self.ga <= 0.0) && self.soft <= 0.0
     }
     /// The box this fills, 0..1 of the output. `ar` is the picture's width over height (None for
-    /// a colour). Pictures that fill are cut to the box; the rest are shown whole.
+    /// a color). Pictures that fill are cut to the box; the rest are shown whole.
     fn fit(&self, size: (f32, f32), rect: [f32; 4], ar: Option<f32>, fill: bool) -> ([f32; 4], [f32; 4]) {
         let [l, t, r, b] = self.crop.map(|c| c.clamp(0.0, 90.0) / 100.0);
         let (cw, ch) = ((1.0 - l - r).max(0.05), (1.0 - t - b).max(0.05));
@@ -148,7 +148,7 @@ impl Look {
         ([(x - w / 2.0) / size.0, (y - h / 2.0) / size.1, w / size.0, h / size.1], uv)
     }
 
-    /// `solid` is a plain colour; otherwise `pic` is (width over height, opaque, premultiplied).
+    /// `solid` is a plain color; otherwise `pic` is (width over height, opaque, premultiplied).
     /// `frame` draws only the border and glow.
     pub fn consts(&self, size: (f32, f32), rect: [f32; 4], solid: Option<[f32; 4]>, pic: Option<(f32, bool, bool)>, frame: bool, mask: Option<Mask>) -> Consts {
         let fill = pic.is_none_or(|p| p.1);

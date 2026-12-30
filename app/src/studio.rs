@@ -6,16 +6,17 @@ use crate::gpu::{Gpu, Layout, Pic, Preview, Target};
 use crate::player::Player;
 use crate::tracks::{AUDIO_KBPS, LiveTrack, RecTrack, Shape, Track};
 use orbyte_core::Logger;
-use orbyte_core::aac::Aac;
+use orbyte_core::aac::{Aac, Bank};
 use orbyte_core::codec::Codec;
 use orbyte_core::config::Destination;
+use orbyte_core::lean::Meters;
 use orbyte_core::live::{Live, REWIND_MS};
 use orbyte_core::mixer::{Mixer, PRIME};
 use orbyte_core::state::{Output, Plan, State, Video, is_page};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -23,7 +24,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::oneshot::Receiver as Receive;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFStartup};
-use windows::Win32::Media::timeBeginPeriod;
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
 use windows::core::HSTRING;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
@@ -75,8 +76,17 @@ pub struct Shared {
     pub missed: AtomicU64,
     /// A game or another window hides Orbyte completely, so nothing on screen needs drawing.
     pub hidden: AtomicBool,
+    /// The window is only a small bar.
+    pub mini: AtomicBool,
     /// Another app is in front.
     pub away: AtomicBool,
+    /// 0 to 2: how far to step back because the graphics card is full.
+    pub ease: AtomicU8,
+    /// What the sound meters show, for the engine to draw. The number goes up when they move.
+    pub meters: Mutex<Meters>,
+    pub moved: AtomicU64,
+    /// The page draws them itself.
+    pub levels: AtomicBool,
     /// Longest and total time spent drawing since last read, in microseconds, and how many times.
     pub work: [AtomicU64; 3],
     /// How long a screen picture takes to reach the preview, in microseconds.
@@ -123,8 +133,32 @@ pub fn media_start() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
-        timeBeginPeriod(1);
     }
+}
+/// Windows can count time in smaller steps, which keeps the whole PC a little more awake. Only ask while
+/// something is being made.
+fn exact_time(on: bool) {
+    static ON: AtomicBool = AtomicBool::new(false);
+    if ON.swap(on, Relaxed) != on {
+        unsafe { if on { timeBeginPeriod(1) } else { timeEndPeriod(1) } };
+    }
+}
+/// The most pixels high each camera is shown, in any scene and picture.
+fn camera_size(st: &State, id: &str) -> u32 {
+    let mut most = 0.0f32;
+    for (i, vertical) in [(0, false), (1, true)] {
+        let o = output(st, i);
+        let (w, h) = o.size();
+        for s in &st.scenes {
+            for q in st.quads(&s.id, vertical).iter().filter(|q| q.target == id) {
+                // Pictures fill their box, so a tall box needs more than its width says.
+                let tall = (q.rect[3] * h as f32).max(q.rect[2] * w as f32 * 9.0 / 16.0);
+                let kept = 1.0 - (q.look.crop[1] + q.look.crop[3]).max(q.look.crop[0] + q.look.crop[2]).clamp(0.0, 90.0) / 100.0;
+                most = most.max(tall / kept);
+            }
+        }
+    }
+    most as u32
 }
 
 impl Studio {
@@ -141,7 +175,12 @@ impl Studio {
             rate: [AtomicU32::new(100), AtomicU32::new(100)],
             missed: AtomicU64::new(0),
             hidden: AtomicBool::new(false),
+            mini: AtomicBool::new(false),
             away: AtomicBool::new(false),
+            ease: AtomicU8::new(0),
+            meters: Default::default(),
+            moved: AtomicU64::new(0),
+            levels: AtomicBool::new(true),
             work: Default::default(),
             lag: AtomicU64::new(0),
             drawn: AtomicU64::new(0),
@@ -389,6 +428,8 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
     let mut cam: Option<crate::camera::Camera> = None;
     let mut last_cam = 0;
     let mut on_pages: Vec<String> = vec![];
+    let mut bars = 0; // which move of the meters the preview last showed
+    let mut whole = true; // the layout changed, so all of the window is new
     let mut plan = Plan::default();
     let mut checked = Instant::now();
     fast_thread("Capture");
@@ -404,7 +445,10 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
                         None => [None, None],
                     }
                 }
-                VideoMsg::Layout(l) => at = l,
+                VideoMsg::Layout(l) => {
+                    sh.levels.store(l.levels || l.meters.is_empty(), Relaxed);
+                    (at, whole) = (l, true);
+                }
                 VideoMsg::Sting(f) => sting = f.iter().filter_map(|(w, h, d)| g.texture(*w, *h, 8, Some(d)).and_then(|t| g.pic(&t, *w, *h, false)).ok()).collect(),
                 VideoMsg::Image(id, w, h, d) => {
                     let p = g.texture(w, h, 8 /* shader resource */, Some(&d)).and_then(|t| g.pic(&t, w, h, false));
@@ -423,11 +467,14 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
         let now = sh.us();
         let news = !Arc::ptr_eq(&st, &known);
         if news {
+            g.sharp.store(st.effort != "light", Relaxed);
+            if st.direct && !known.direct {
+                crate::encoder::forgive(); // switched back on, so it gets another try
+            }
             sync_sources(&mut src, &st, sh, &g);
             if !st.same_but_sound(&known) {
                 g.changed();
             }
-            crate::capture::FPS.store((0..2).filter(|i| output(&st, *i).on).map(|i| output(&st, i).fps()).max().unwrap_or(60), Relaxed);
             if st.scene != scene {
                 let old = std::mem::take(&mut scene);
                 let how = if st.trans == "sting" && sting.is_empty() { "fade" } else { &st.trans };
@@ -442,17 +489,37 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
             g.changed();
         }
 
+        // Covered, and nothing is being streamed, recorded or shown anywhere: let the sources rest.
+        let making = st.keep || st.vcam.on || (0..2).any(|i| sh.tracks[i].lock().unwrap().busy());
+        exact_time(making);
+        let idle = !making && (sh.mini.load(Relaxed) || st.eco && sh.hidden.load(Relaxed));
+        // While you do something else, only the preview needs pictures, and that's slower.
+        let pictures = if making || !sh.away.load(Relaxed) { (0..2).filter(|i| output(&st, *i).on).map(|i| output(&st, i).fps()).max().unwrap_or(60) } else { st.pfps.clamp(5, 60) as u32 };
+        crate::capture::FPS.store(pictures, Relaxed);
+        crate::capture::COPY.store(st.plain, Relaxed);
+
         // Newest picture from everything on screen.
         let shows: Vec<&str> = std::iter::once(&scene).chain(change.as_ref().map(|c| &c.old)).chain(st.studio.on.then_some(&st.studio.scene)).map(|s| s.as_str()).collect();
         if news || !plan.is_for(&shows) {
             plan = Plan::new(&st, &shows);
         }
         // While streaming, a round for the preview may have looked a moment ago. Don't copy it all twice.
-        let look = !on_time || now - looked > 5_000 || enc.iter().all(|e| e.is_none());
+        let look = !idle && (!on_time || now - looked > 5_000 || enc.iter().all(|e| e.is_none()));
         if look {
             looked = now;
         }
-        for id in plan.targets.iter().filter(|_| look) {
+        // Something solid can cover a source completely, like a game in front of the whole screen. Nobody sees it, so
+        // it isn't captured or drawn. Going by the pictures there are, it's back as soon as the cover goes.
+        let mut under: HashSet<&str> = HashSet::new();
+        let mut above: HashSet<&str> = HashSet::new();
+        for q in shows.iter().flat_map(|s| [plan.quads(s, false), plan.quads(s, true)]) {
+            for (q, b) in q.iter().zip(orbyte_core::lean::buried(q, |q| crate::gpu::solid(q, &src.pics))) {
+                let id = if q.target.is_empty() { &q.source } else { &q.target };
+                if b { under.insert(id) } else { above.insert(id) };
+            }
+        }
+        under.retain(|id| !above.contains(id));
+        for id in plan.targets.iter().filter(|id| look && !under.contains(id.as_str())) {
             let p = if let Some(c) = src.screens.get_mut(id) {
                 let p = c.poll(&g, &dev);
                 sh.problem(id, c.error.clone());
@@ -469,14 +536,14 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
                 None => src.pics.remove(id).inspect(|_| g.changed()),
             };
         }
-        src.screens.iter_mut().filter(|(id, _)| !plan.targets.contains(id)).for_each(|(_, c)| c.rest());
-
-        src.webs.iter_mut().filter(|(id, _)| !plan.pages.contains(id)).for_each(|(_, c)| c.rest());
-        if plan.pages != on_pages {
-            on_pages.clone_from(&plan.pages);
+        src.screens.iter_mut().filter(|(id, _)| idle || under.contains(id.as_str()) || !plan.targets.contains(id)).for_each(|(_, c)| c.rest());
+        let pages: Vec<String> = if idle { vec![] } else { plan.pages.iter().filter(|p| !under.contains(p.as_str())).cloned().collect() };
+        src.webs.iter_mut().filter(|(id, _)| !pages.contains(id)).for_each(|(_, c)| c.rest());
+        if pages != on_pages {
+            on_pages.clone_from(&pages);
             crate::web::show(on_pages.clone());
         }
-        for id in &plan.pages {
+        for id in &pages {
             if let Some(p) = src.webs.get_mut(id).and_then(|c| c.poll(&g, &dev)) {
                 src.pics.insert(id.clone(), p);
             }
@@ -613,12 +680,16 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
                 continue;
             }
             if enc[i].as_ref().is_some_and(|e| e.failed()) {
-                soft = true;
+                if enc[i].as_ref().unwrap().give_up() {
+                    sh.toast("Direct encoding stopped, so Orbyte is using the graphics card through Windows");
+                } else {
+                    soft = true;
+                    sh.toast("The graphics card encoder stopped, so Orbyte switched to the processor");
+                }
                 enc[i] = None;
-                sh.toast("The graphics card encoder stopped, so Orbyte switched to the processor");
             }
             if enc[i].is_none() {
-                let set = Settings { w: sp.w, h: sp.h, fps: sp.fps, kbps: sp.kbps, hardware: st.enc != "cpu" && !soft, codec, key_secs: st.kf.clamp(1, 4), bframes: if st.bframes && st.enc != "cpu" && !soft && codec != Codec::Av1 { 2 } else { 0 }, effort: match st.effort.as_str() { "light" => Some(20), "best" => Some(80), _ => None } };
+                let set = Settings { w: sp.w, h: sp.h, fps: sp.fps, kbps: sp.kbps, hardware: st.enc != "cpu" && !soft, direct: st.direct, codec, key_secs: st.kf.clamp(1, 4), bframes: if st.bframes && st.enc != "cpu" && !soft && codec != Codec::Av1 { 2 } else { 0 }, effort: match st.effort.as_str() { "light" => Some(20), "best" => Some(80), _ => None } };
                 let s2 = sh.clone();
                 let out = Box::new(move |us, f| s2.tracks[i].lock().unwrap().video(us, &f, codec, sp, &s2.asc));
                 sh.tracks[i].lock().unwrap().codec = codec;
@@ -667,18 +738,27 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
         // while you play, none when it's covered.
         let nothing = [at.l, at.v, at.pl, at.pv].iter().all(|r| r[2] <= 0.0); // the preview is hidden: only the background is left to paint
         let away = sh.away.load(Relaxed);
-        let every = if nothing { 100_000 } else if away { 1_000_000 / st.pfps.clamp(5, 60) as u64 } else { 16_667 };
+        let easy = sh.ease.load(Relaxed);
+        let every = if easy == 2 { 500_000 } else if nothing || easy == 1 { 100_000 } else if away { 1_000_000 / st.pfps.clamp(5, 60) as u64 } else { 16_667 };
         // A still preview isn't drawn again and again: once a second is only there to be safe.
-        let same = seen_at.0 == fresh && now - seen_at.1 < 1_000_000 && change.is_none() && !replaying;
+        let bar = sh.moved.load(Relaxed);
+        let still = seen_at.0 == fresh && change.is_none() && !replaying;
+        let same = still && bar == bars && !whole && now - seen_at.1 < 1_000_000;
         if !hidden && !same && now + EARLY >= next_view {
             // Pictures come a little early or late. That mustn't cost one, or add up to more than the limit.
             next_view = (next_view + every).max(now + every / 4);
-            seen_at = (fresh, now);
+            // Everything again once a second, only to be safe.
+            let only = (!whole && !st.plain && now - seen_at.1 < 1_000_000).then_some((!still, bar != bars));
+            seen_at = (fresh, if only.is_some() { seen_at.1 } else { now });
+            (bars, whole) = (bar, false);
             let pick = |i: usize| pics[i].as_ref().map(|p| p.mix.as_ref().unwrap_or(&p.to).pic.clone());
             let (l, v) = (pick(0), pick(1));
             let made = |i: usize| edit[i].as_ref().map(|e| &e.0.pic);
             let show = if st.studio.on { vec![(at.l, made(0)), (at.v, made(1)), (at.pl, l.as_ref()), (at.pv, v.as_ref())] } else { vec![(at.l, l.as_ref()), (at.v, v.as_ref())] };
-            if let Err(e) = view.draw(&g, *size, &at, &show) {
+            let meters = sh.meters.lock().unwrap();
+            let drawn = view.draw(&g, *size, &at, &show, &|id| meters.get(id), only);
+            drop(meters);
+            if let Err(e) = drawn {
                 let gone = unsafe { g.dev.GetDeviceRemovedReason() };
                 if gone.is_err() {
                     return gone;
@@ -715,7 +795,7 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
                 waiter.wait(open - now, false); // the limit: nothing can be shown before then anyway
             }
             let now = sh.us();
-            let behind = eager && now >= open && g.stamp.load(Relaxed) != seen_at.0; // already have something to show
+            let behind = eager && now >= open && (g.stamp.load(Relaxed) != seen_at.0 || sh.moved.load(Relaxed) != bars); // already have something to show
             if due > now && !behind {
                 waiter.wait(due - now, eager && now >= open);
             }
@@ -740,7 +820,11 @@ fn sync_sources(src: &mut Sources, st: &State, sh: &Shared, g: &Gpu) {
     let used: HashSet<&str> = all.iter().filter(|s| !s.target.is_empty()).map(|s| s.target.as_str()).collect();
     for id in &used {
         if id.starts_with("cam:") {
-            src.cams.entry(id.to_string()).or_insert_with(|| Camera::new(id, g));
+            let need = (camera_size(st, id), (0..2).filter(|i| output(st, *i).on).map(|i| output(st, i).fps()).max().unwrap_or(60));
+            src.cams.entry(id.to_string()).or_insert_with(|| Camera::new(id, g, need));
+            let c = src.cams.get_mut(*id).unwrap();
+            c.need(need.0, need.1);
+            c.delay(st.camera_delay(id));
         } else if id.starts_with("mon:") || id.starts_with("win:") {
             src.screens.entry(id.to_string()).or_insert_with(|| ScreenCapture::new(id));
         }
@@ -757,39 +841,31 @@ fn sync_sources(src: &mut Sources, st: &State, sh: &Shared, g: &Gpu) {
     sh.problems.lock().unwrap().retain(|k, _| ids.contains(k.as_str()) || st.ch.iter().any(|c| c.id == *k));
 }
 
-struct Coder {
-    aac: Aac,
-    t0: u64,
-    made: u64,
-}
-impl Coder {
-    /// Encode one block and return (time, frame) pairs on the shared clock.
-    fn push(&mut self, pcm: &[f32]) -> Vec<(u64, Vec<u8>)> {
-        let lag = self.aac.delay as i64 + (PRIME / 2) as i64;
-        self.aac
-            .push(pcm)
-            .into_iter()
-            .map(|f| {
-                let us = self.t0 as i64 + (self.made as i64 * 1024 - lag) * 1000 / 48;
-                self.made += 1;
-                (us.max(0) as u64, f)
-            })
-            .collect()
-    }
-}
-
 fn sound_loop(sh: &Arc<Shared>) {
     fast_thread("Pro Audio");
     const N: usize = 1024;
     let mut caps: HashMap<String, Capture> = HashMap::new();
     let mut mixer = Mixer::default();
-    let mut coders: [Option<Coder>; 3] = [None, None, None]; // live, recording and clips, Twitch VOD
-    let mut each: HashMap<String, Coder> = HashMap::new(); // sounds recorded by themselves
+    let mut bank = Bank::new(AUDIO_KBPS);
+    let silence = vec![0.0; N * 2];
     let (start, mut blocks) = (sh.us(), 0u64);
     let (mut shown, mut heard) = (0, 0);
     let mut peaks: HashMap<String, f32> = HashMap::new();
+    let mut used = sh.us();
     while !sh.quit.load(Relaxed) {
         let st = sh.state.read().unwrap().clone();
+        // Nothing is made and nobody is looking at the meters: let go of the mic and the rest until one of them changes.
+        let gone = sh.mini.load(Relaxed) || st.eco && sh.hidden.load(Relaxed);
+        if !gone || st.keep || sh.tracks.iter().any(|t| t.lock().unwrap().busy()) {
+            used = sh.us();
+        } else if sh.us() - used > 5_000_000 {
+            caps.clear();
+            peaks.clear();
+            bank.clear();
+            std::thread::sleep(Duration::from_millis(50));
+            blocks = (sh.us() - start) * 48 / 1000 / N as u64; // carry on from now
+            continue;
+        }
         let files = |t: &str| t == "vid:files";
         caps.retain(|id, c| st.ch.iter().any(|x| x.id == *id && x.target == c.target));
         for c in st.ch.iter().filter(|c| !c.target.is_empty() && !files(&c.target)) {
@@ -812,60 +888,60 @@ fn sound_loop(sh: &Arc<Shared>) {
             *e = e.max(p);
         }
         let want = [sh.tracks.iter().any(|t| t.lock().unwrap().live.is_some()), sh.tracks.iter().any(|t| t.lock().unwrap().busy())];
-        for (k, bus) in [&m.live, &m.rec].into_iter().enumerate() {
-            if !want[k] {
-                coders[k] = None;
-                continue;
-            }
-            if coders[k].is_none() {
-                coders[k] = Aac::new(AUDIO_KBPS).ok().map(|aac| Coder { aac, t0: block_at, made: 0 });
-                if k == 0 {
-                    // Started together, so frame for frame they cover the same moments.
-                    coders[2] = Aac::new(AUDIO_KBPS).ok().map(|aac| Coder { aac, t0: block_at, made: 0 });
-                }
-            }
-            let vod: Vec<_> = if k == 0 { coders[2].as_mut().map(|c| c.push(&m.vod)).unwrap_or_default() } else { vec![] };
-            let Some(c) = &mut coders[k] else { continue };
-            for (n, (us, f)) in c.push(bus).into_iter().enumerate() {
-                for t in &sh.tracks {
-                    let mut t = t.lock().unwrap();
-                    if k == 0 { t.live_audio(us, &f, vod.get(n).map(|v| &v.1[..])) } else { t.rec_audio(us, &f) }
-                }
-            }
+        // Live, recording and clips, the Twitch VOD, then sounds recorded by themselves. A channel that's
+        // removed mid-recording goes quiet on its track; one added later is only in the mix.
+        let mut mixes: Vec<(&str, &[f32])> = Vec::with_capacity(3 + split.len());
+        if want[0] {
+            mixes.extend([("live", &m.live[..]), ("vod", &m.vod[..])]);
         }
-        // A channel that's removed mid-recording goes quiet on its track; one added later is only in the mix.
-        each.retain(|id, _| split.contains(id));
-        for id in &split {
-            if !each.contains_key(id) {
-                let Ok(aac) = Aac::new(AUDIO_KBPS) else { continue };
-                each.insert(id.clone(), Coder { aac, t0: block_at, made: 0 });
-            }
-            let quiet;
-            let pcm = match m.each.iter().find(|e| e.0 == *id) {
-                Some(e) => &e.1,
-                None => {
-                    quiet = vec![0.0; N * 2];
-                    &quiet
-                }
-            };
-            for (us, f) in each.get_mut(id).unwrap().push(pcm) {
-                sh.tracks.iter().for_each(|t| t.lock().unwrap().rec_each(id, us, &f));
+        if want[1] {
+            mixes.push(("rec", &m.rec[..]));
+        }
+        let names: Vec<(String, &String)> = split.iter().map(|id| (format!("track {id}"), id)).collect();
+        mixes.extend(names.iter().map(|(n, id)| (n.as_str(), m.each.iter().find(|e| e.0 == **id).map_or(&silence[..], |e| &e.1[..]))));
+        let made = bank.push(block_at, (PRIME / 2) as u32, &mixes);
+        let of = |name: &str| mixes.iter().position(|x| x.0 == name).map_or(&[][..], |i| &made[i][..]);
+        for (us, f) in of("live") {
+            // The same moment of the VOD's sound. Clocks can round a microsecond apart.
+            let vod = of("vod").iter().find(|v| v.0.abs_diff(*us) < 1000).map(|v| &v.1[..]);
+            sh.tracks.iter().for_each(|t| t.lock().unwrap().live_audio(*us, f, vod));
+        }
+        for (us, f) in of("rec") {
+            sh.tracks.iter().for_each(|t| t.lock().unwrap().rec_audio(*us, f));
+        }
+        for (name, id) in &names {
+            for (us, f) in of(name) {
+                sh.tracks.iter().for_each(|t| t.lock().unwrap().rec_each(id, *us, f));
             }
         }
         let now = sh.us();
-        if sh.hidden.load(Relaxed) {
+        if sh.hidden.load(Relaxed) || sh.mini.load(Relaxed) {
             peaks.clear(); // nobody is watching the meters
-        } else if now - shown > 45_000 {
+        } else if now - shown > if sh.away.load(Relaxed) || sh.ease.load(Relaxed) > 0 { 95_000 } else { 45_000 } {
             shown = now;
-            if peaks.values().any(|p| *p > 0.001) {
-                heard = now;
+            if !sh.levels.load(Relaxed) {
+                // The engine draws them under the page, which costs next to nothing.
+                let (moved, hot) = sh.meters.lock().unwrap().step(now, &peaks);
+                for id in hot.iter().filter(|id| st.ch.iter().any(|c| c.id == **id && !c.mute)) {
+                    (sh.emit)(json!({ "t": "hot", "id": id }));
+                }
+                if moved {
+                    sh.moved.fetch_add(1, Relaxed);
+                    crate::bell::picture();
+                }
+                peaks.retain(|k, _| st.ch.iter().any(|c| c.id == *k));
+                peaks.values_mut().for_each(|p| *p = 0.0);
+            } else {
+                if peaks.values().any(|p| *p > 0.001) {
+                    heard = now;
+                }
+                // Two seconds of quiet lets the meters fall to nothing. After that there's nothing to show.
+                if now - heard < 2_000_000 {
+                    let p: serde_json::Map<String, serde_json::Value> = peaks.drain().map(|(k, v)| (k, json!((v * 1000.0).round() / 1000.0))).collect();
+                    (sh.emit)(json!({ "t": "peaks", "p": p }));
+                }
+                peaks.clear();
             }
-            // Two seconds of quiet lets the meters fall to nothing. After that there's nothing to show.
-            if now - heard < 2_000_000 {
-                let p: serde_json::Map<String, serde_json::Value> = peaks.drain().map(|(k, v)| (k, json!((v * 1000.0).round() / 1000.0))).collect();
-                (sh.emit)(json!({ "t": "peaks", "p": p }));
-            }
-            peaks.clear();
         }
         blocks += 1;
         let due = start + blocks * N as u64 * 1000 / 48;
@@ -874,8 +950,7 @@ fn sound_loop(sh: &Arc<Shared>) {
             std::thread::sleep(Duration::from_micros(due - now));
         } else if now - due > 2_000_000 {
             blocks += (now - due) * 48 / 1000 / N as u64; // the PC was asleep: skip ahead
-            coders = [None, None, None];
-            each.clear();
+            bank.clear();
         }
     }
 }

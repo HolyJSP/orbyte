@@ -30,18 +30,18 @@ pub struct Mp4<W: Write> {
     pub bytes: u64,
 }
 
-fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+pub(crate) fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
     v.extend_from_slice(kind);
     v.extend_from_slice(body);
     v
 }
-fn full(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+pub(crate) fn full(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     let mut b = (((version as u32) << 24) | flags).to_be_bytes().to_vec();
     b.extend_from_slice(body);
     bx(kind, &b)
 }
-fn be32(v: &[u32]) -> Vec<u8> {
+pub(crate) fn be32(v: &[u32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_be_bytes()).collect()
 }
 const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
@@ -102,46 +102,17 @@ impl<W: Write> Mp4<W> {
     fn header(&mut self, c: &Config) -> io::Result<()> {
         let (w, h) = (self.width, self.height);
         let ftyp = bx(b"ftyp", b"isom\0\0\x02\0isomiso6mp41");
-        let mut mvhd = be32(&[0, 0, 1000, 0, 0x10000, 0x0100_0000, 0, 0]);
-        mvhd.extend(be32(&MATRIX));
-        mvhd.extend(be32(&[0, 0, 0, 0, 0, 0, self.audio.len() as u32 + 2]));
-
-        let mut visual = vec![0; 6];
-        visual.extend([0, 1]);
-        visual.extend([0; 16]);
-        visual.extend(w.to_be_bytes());
-        visual.extend(h.to_be_bytes());
-        visual.extend(be32(&[0x48_0000, 0x48_0000, 0]));
-        visual.extend([0, 1]);
-        visual.extend([0; 32]);
-        visual.extend([0, 0x18, 0xff, 0xff]);
-        visual.extend(bx([b"avcC", b"hvcC", b"av1C"][c.codec as usize], &c.data));
-        visual.extend(bx(b"colr", &[&b"nclx"[..], &[0, 1, 0, 1, 0, 1, 0]].concat()));
-
-        let mut sound = vec![0; 6];
-        sound.extend([0, 1]);
-        sound.extend([0; 8]);
-        sound.extend([0, 2, 0, 16, 0, 0, 0, 0]);
-        sound.extend((AUDIO_SCALE << 16).to_be_bytes());
-        let a = self.asc.len() as u8;
-        let mut es = vec![3, 23 + a, 0, 1, 0, 4, 15 + a, 0x40, 0x15];
-        es.extend([0; 11]);
-        es.extend([5, a]);
-        es.extend(&self.asc);
-        es.extend([6, 1, 2]);
-        sound.extend(full(b"esds", 0, 0, &es));
-
-        let v = trak(1, VIDEO_SCALE, b"vide", &full(b"vmhd", 0, 1, &[0; 8]), &bx(c.codec.four(), &visual), w, h, "Orbyte", true);
-        let entry = bx(b"mp4a", &sound);
+        let v = trak(1, VIDEO_SCALE, b"vide", &full(b"vmhd", 0, 1, &[0; 8]), &empty_table(&picture(c, w, h, (1, 1, 1, false))), w, h, "Orbyte", true, (0, 0));
+        let entry = empty_table(&sound(&self.asc));
         let s: Vec<u8> = (0..self.audio.len())
             .flat_map(|i| {
                 let name = if i == 0 { if self.names.is_empty() { "Orbyte" } else { "Everything" } } else { &self.names[i - 1] };
-                trak(2 + i as u32, AUDIO_SCALE, b"soun", &full(b"smhd", 0, 0, &[0; 4]), &entry, 0, 0, name, i == 0)
+                trak(2 + i as u32, AUDIO_SCALE, b"soun", &full(b"smhd", 0, 0, &[0; 4]), &entry, 0, 0, name, i == 0, (0, 0))
             })
             .collect();
         let trex = |id| full(b"trex", 0, 0, &be32(&[id, 1, 0, 0, 0]));
         let mvex = bx(b"mvex", &(1..self.audio.len() as u32 + 2).flat_map(trex).collect::<Vec<u8>>());
-        let moov = bx(b"moov", &[full(b"mvhd", 0, 0, &mvhd), v, s, mvex].concat());
+        let moov = bx(b"moov", &[mvhd(0, self.audio.len() as u32 + 2), v, s, mvex].concat());
         self.put(&ftyp)?;
         self.put(&moov)
     }
@@ -209,9 +180,56 @@ impl<W: Write> Mp4<W> {
     }
 }
 
+/// What the file is as a whole: its length in milliseconds and the next free track number.
+pub(crate) fn mvhd(ms: u32, next: u32) -> Vec<u8> {
+    let mut b = be32(&[0, 0, 1000, ms, 0x10000, 0x0100_0000, 0, 0]);
+    b.extend(be32(&MATRIX));
+    b.extend(be32(&[0, 0, 0, 0, 0, 0, next]));
+    full(b"mvhd", 0, 0, &b)
+}
+/// Describes the picture's format.
+pub(crate) fn picture(c: &Config, w: u16, h: u16, color: (u8, u8, u8, bool)) -> Vec<u8> {
+    let mut visual = vec![0; 6];
+    visual.extend([0, 1]);
+    visual.extend([0; 16]);
+    visual.extend(w.to_be_bytes());
+    visual.extend(h.to_be_bytes());
+    visual.extend(be32(&[0x48_0000, 0x48_0000, 0]));
+    visual.extend([0, 1]);
+    visual.extend([0; 32]);
+    visual.extend([0, 0x18, 0xff, 0xff]);
+    visual.extend(bx([b"avcC", b"hvcC", b"av1C"][c.codec as usize], &c.data));
+    visual.extend(bx(b"colr", &[&b"nclx"[..], &[0, color.0, 0, color.1, 0, color.2, (color.3 as u8) << 7]].concat()));
+    bx(c.codec.four(), &visual)
+}
+/// Describes the sound's format.
+pub(crate) fn sound(asc: &[u8]) -> Vec<u8> {
+    let mut sound = vec![0; 6];
+    sound.extend([0, 1]);
+    sound.extend([0; 8]);
+    sound.extend([0, 2, 0, 16, 0, 0, 0, 0]);
+    sound.extend((AUDIO_SCALE << 16).to_be_bytes());
+    let a = asc.len() as u8;
+    let mut es = vec![3, 23 + a, 0, 1, 0, 4, 15 + a, 0x40, 0x15];
+    es.extend([0; 11]);
+    es.extend([5, a]);
+    es.extend(asc);
+    es.extend([6, 1, 2]);
+    sound.extend(full(b"esds", 0, 0, &es));
+    bx(b"mp4a", &sound)
+}
+/// For files that come in pieces: every list is empty here.
+fn empty_table(entry: &[u8]) -> Vec<u8> {
+    let mut stsd = be32(&[1]);
+    stsd.extend(entry);
+    let empty = |k| full(k, 0, 0, &[0; 4]);
+    [full(b"stsd", 0, 0, &stsd), empty(b"stts"), empty(b"stsc"), full(b"stsz", 0, 0, &[0; 8]), empty(b"stco")].concat()
+}
+
 #[allow(clippy::too_many_arguments)]
-fn trak(id: u32, scale: u32, handler: &[u8; 4], media_header: &[u8], entry: &[u8], w: u16, h: u16, name: &str, on: bool) -> Vec<u8> {
-    let mut tkhd = be32(&[0, 0, id, 0, 0, 0, 0, (w == 0) as u32, if w == 0 { 0x0100_0000 } else { 0 }]);
+pub(crate) fn trak(id: u32, scale: u32, handler: &[u8; 4], media_header: &[u8], table: &[u8], w: u16, h: u16, name: &str, on: bool, len: (u32, u32)) -> Vec<u8> {
+    // `len` is how long it is, in milliseconds and in the track's own units.
+    let mut tkhd = be32(&[0, 0, id, 0, len.0, 0, 0, (w == 0) as u32, if w == 0 { 0x0100_0000 } else { 0 }]);
     tkhd.extend(be32(&MATRIX));
     tkhd.extend(be32(&[(w as u32) << 16, (h as u32) << 16]));
     let mut hdlr = vec![0; 4];
@@ -219,13 +237,10 @@ fn trak(id: u32, scale: u32, handler: &[u8; 4], media_header: &[u8], entry: &[u8
     hdlr.extend([0; 12]);
     hdlr.extend(name.bytes().filter(|b| *b != 0));
     hdlr.push(0);
-    let mut stsd = be32(&[1]);
-    stsd.extend(entry);
-    let empty = |k| full(k, 0, 0, &[0; 4]);
-    let stbl = bx(b"stbl", &[full(b"stsd", 0, 0, &stsd), empty(b"stts"), empty(b"stsc"), full(b"stsz", 0, 0, &[0; 8]), empty(b"stco")].concat());
+    let stbl = bx(b"stbl", table);
     let dref = full(b"dref", 0, 0, &[&be32(&[1])[..], &full(b"url ", 0, 1, &[])].concat());
     let minf = bx(b"minf", &[media_header.to_vec(), bx(b"dinf", &dref), stbl].concat());
-    let mdhd = full(b"mdhd", 0, 0, &be32(&[0, 0, scale, 0, 0x55c4_0000]));
+    let mdhd = full(b"mdhd", 0, 0, &be32(&[0, 0, scale, len.1, 0x55c4_0000]));
     let mdia = bx(b"mdia", &[mdhd, full(b"hdlr", 0, 0, &hdlr), minf].concat());
     bx(b"trak", &[full(b"tkhd", 0, if on { 3 } else { 2 }, &tkhd), mdia].concat())
 }

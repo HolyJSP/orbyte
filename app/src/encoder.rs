@@ -1,8 +1,11 @@
-//! H.264, HEVC and AV1 encoding with Windows Media Foundation. It uses the graphics card's own encoder
-//! (NVIDIA, AMD or Intel), or Microsoft's processor encoder when asked or when there is none.
+//! H.264, HEVC and AV1 encoding. NVIDIA's and AMD's encoders are spoken to directly (`orbyte_core::card`), which
+//! gives a better picture. Everything else goes through Windows Media Foundation: Intel's encoder, any card where
+//! the direct way doesn't work, and Microsoft's processor encoder when asked or when there is none.
 use crate::gpu::{Gpu, Target};
+use orbyte_core::card::{self, Card, Effort, SLOTS};
 use orbyte_core::codec::{Codec, Frame, Parser};
 use orbyte_core::h264::Order;
+use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
@@ -12,9 +15,10 @@ use windows::Win32::Foundation::E_NOTIMPL;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
-use windows::core::{GUID, Interface, Result};
+use windows::core::{GUID, Interface, PCSTR, PCWSTR, Result, s, w};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Settings {
@@ -23,6 +27,8 @@ pub struct Settings {
     pub fps: u32,
     pub kbps: u32,
     pub hardware: bool,
+    /// Speak to NVIDIA's and AMD's encoders directly instead of through Windows.
+    pub direct: bool,
     pub codec: Codec,
     /// Seconds between keyframes, and B-frames in a row (0 or 2).
     pub key_secs: u32,
@@ -37,10 +43,17 @@ pub type Out = Box<dyn FnMut(u64, Frame) + Send>;
 struct Send2(IMFSample);
 unsafe impl Send for Send2 {} // Media Foundation samples are free-threaded
 
+enum Way {
+    Windows(SyncSender<Send2>),
+    /// Texture numbers and times, the textures themselves, and the numbers nobody is using.
+    Direct(SyncSender<(usize, u64)>, Vec<ID3D11Texture2D>, Arc<Mutex<Vec<usize>>>),
+}
+
 pub struct Encoder {
     pub set: Settings,
     pub name: String,
-    tx: Option<SyncSender<Send2>>,
+    pub direct: bool,
+    way: Option<Way>,
     thread: Option<std::thread::JoinHandle<()>>,
     conv: Converter,
     want_key: Arc<AtomicBool>,
@@ -73,20 +86,30 @@ fn video_type(sub: &GUID, s: &Settings) -> Result<IMFMediaType> {
     }
 }
 
+fn nv12(g: &Gpu, s: &Settings, usage: D3D11_USAGE, bind: u32, access: u32) -> Result<ID3D11Texture2D> {
+    let d = D3D11_TEXTURE2D_DESC { Width: s.w, Height: s.h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_NV12, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: usage, BindFlags: bind, CPUAccessFlags: access, MiscFlags: 0 };
+    let mut t = None;
+    unsafe { g.dev.CreateTexture2D(&d, None, Some(&mut t)) }.map(|_| t.unwrap())
+}
+
 /// Turns the finished picture (BGRA) into what encoders take (NV12), on the graphics card.
 struct Converter {
     vctx: ID3D11VideoContext,
     vdev: ID3D11VideoDevice,
     en: ID3D11VideoProcessorEnumerator,
     vp: ID3D11VideoProcessor,
-    pool: IMFVideoSampleAllocatorEx,
+    /// Not needed for direct encoding, which has textures of its own.
+    pool: Option<IMFVideoSampleAllocatorEx>,
     /// Processor encoding only: plain memory copies.
     cpu: Option<(ID3D11Texture2D, ID3D11Texture2D)>,
     s: Settings,
+    /// Made once for each picture and used again. There are only a few, and they take turns.
+    ins: RefCell<Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>>,
+    outs: RefCell<Vec<(ID3D11Texture2D, u32, ID3D11VideoProcessorOutputView)>>,
 }
 
 impl Converter {
-    fn new(g: &Gpu, mgr: &IMFDXGIDeviceManager, s: Settings, cpu: bool) -> Result<Converter> {
+    fn new(g: &Gpu, mgr: Option<&IMFDXGIDeviceManager>, s: Settings, cpu: bool) -> Result<Converter> {
         unsafe {
             let vdev: ID3D11VideoDevice = g.dev.cast()?;
             let vctx: ID3D11VideoContext = g.ctx.cast()?;
@@ -107,46 +130,73 @@ impl Converter {
             // full-range RGB in; BT.709 studio-range YUV out
             vctx.VideoProcessorSetStreamColorSpace(&vp, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
             vctx.VideoProcessorSetOutputColorSpace(&vp, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 2 | 1 << 4 });
-            let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
-            MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut p)?;
-            let pool = IMFVideoSampleAllocatorEx::from_raw(p);
-            pool.SetDirectXManager(mgr)?;
-            let mut a = None;
-            MFCreateAttributes(&mut a, 2)?;
-            let a = a.unwrap();
-            a.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
-            a.SetUINT32(&MF_SA_D3D11_USAGE, D3D11_USAGE_DEFAULT.0 as u32)?;
-            pool.InitializeSampleAllocatorEx(3, 12, &a, &video_type(&MFVideoFormat_NV12, &s)?)?;
+            let pool = match mgr {
+                Some(mgr) => {
+                    let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+                    MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut p)?;
+                    let pool = IMFVideoSampleAllocatorEx::from_raw(p);
+                    pool.SetDirectXManager(mgr)?;
+                    let mut a = None;
+                    MFCreateAttributes(&mut a, 2)?;
+                    let a = a.unwrap();
+                    a.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
+                    a.SetUINT32(&MF_SA_D3D11_USAGE, D3D11_USAGE_DEFAULT.0 as u32)?;
+                    pool.InitializeSampleAllocatorEx(3, 12, &a, &video_type(&MFVideoFormat_NV12, &s)?)?;
+                    Some(pool)
+                }
+                None => None,
+            };
             let cpu = if cpu {
-                let mk = |usage, bind, access| {
-                    let d = D3D11_TEXTURE2D_DESC { Width: s.w, Height: s.h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_NV12, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: usage, BindFlags: bind, CPUAccessFlags: access, MiscFlags: 0 };
-                    let mut t = None;
-                    g.dev.CreateTexture2D(&d, None, Some(&mut t)).map(|_| t.unwrap())
-                };
+                let mk = |usage, bind, access| nv12(g, &s, usage, bind, access);
                 Some((mk(D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0)?, mk(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32)?))
             } else {
                 None
             };
-            Ok(Converter { vctx, vdev, en, vp, pool, cpu, s })
+            Ok(Converter { vctx, vdev, en, vp, pool, cpu, s, ins: Default::default(), outs: Default::default() })
         }
     }
 
-    fn blit(&self, from: &Target, to: &ID3D11Texture2D, slice: u32) -> Result<()> {
+    fn view_in(&self, from: &ID3D11Texture2D) -> Result<ID3D11VideoProcessorInputView> {
+        let mut l = self.ins.borrow_mut();
+        if let Some(v) = l.iter().find(|v| v.0 == *from) {
+            return Ok(v.1.clone());
+        }
+        let d = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC { FourCC: 0, ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D, Anonymous: Default::default() };
+        let mut v = None;
+        unsafe { self.vdev.CreateVideoProcessorInputView(from, &self.en, &d, Some(&mut v))? };
+        if l.len() >= 4 {
+            l.clear(); // the scene's own picture and the one for scene changes, which comes and goes
+        }
+        l.push((from.clone(), v.clone().unwrap()));
+        Ok(v.unwrap())
+    }
+    fn view_out(&self, to: &ID3D11Texture2D, slice: u32) -> Result<ID3D11VideoProcessorOutputView> {
+        let mut l = self.outs.borrow_mut();
+        if let Some(v) = l.iter().find(|v| v.0 == *to && v.1 == slice) {
+            return Ok(v.2.clone());
+        }
+        let mut d = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC { ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D, ..Default::default() };
+        let mut t = D3D11_TEXTURE2D_DESC::default();
+        let mut v = None;
         unsafe {
-            let ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC { FourCC: 0, ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D, Anonymous: Default::default() };
-            let mut iv = None;
-            self.vdev.CreateVideoProcessorInputView(&from.tex, &self.en, &ivd, Some(&mut iv))?;
-            let mut ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC { ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D, ..Default::default() };
-            let mut d = D3D11_TEXTURE2D_DESC::default();
-            to.GetDesc(&mut d);
-            if d.ArraySize > 1 {
-                ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
-                ovd.Anonymous.Texture2DArray = D3D11_TEX2D_ARRAY_VPOV { MipSlice: 0, FirstArraySlice: slice, ArraySize: 1 };
+            to.GetDesc(&mut t);
+            if t.ArraySize > 1 {
+                d.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+                d.Anonymous.Texture2DArray = D3D11_TEX2D_ARRAY_VPOV { MipSlice: 0, FirstArraySlice: slice, ArraySize: 1 };
             }
-            let mut ov = None;
-            self.vdev.CreateVideoProcessorOutputView(to, &self.en, &ovd, Some(&mut ov))?;
-            let mut st = [D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: ManuallyDrop::new(iv), ..Default::default() }];
-            let r = self.vctx.VideoProcessorBlt(&self.vp, &ov.unwrap(), 0, &st);
+            self.vdev.CreateVideoProcessorOutputView(to, &self.en, &d, Some(&mut v))?;
+        }
+        if l.len() >= 16 {
+            l.clear();
+        }
+        l.push((to.clone(), slice, v.clone().unwrap()));
+        Ok(v.unwrap())
+    }
+    fn blit(&self, from: &Target, to: &ID3D11Texture2D, slice: u32) -> Result<()> {
+        let (iv, ov) = (self.view_in(&from.tex)?, self.view_out(to, slice)?);
+        let mut st = [D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: ManuallyDrop::new(Some(iv)), ..Default::default() }];
+        unsafe {
+            let r = self.vctx.VideoProcessorBlt(&self.vp, &ov, 0, &st);
             ManuallyDrop::drop(&mut st[0].pInputSurface);
             r
         }
@@ -177,7 +227,7 @@ impl Converter {
                 g.ctx.Unmap(read, 0);
                 return r;
             }
-            let s = match self.pool.AllocateSample() {
+            let s = match self.pool.as_ref().ok_or(E_NOTIMPL)?.AllocateSample() {
                 Ok(s) => s,
                 Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => return Ok(None),
                 Err(e) => return Err(e),
@@ -443,8 +493,123 @@ impl Mft {
     }
 }
 
+/// Set when the direct way failed, so this run of Orbyte doesn't try it again.
+static OFF: AtomicBool = AtomicBool::new(false);
+/// It's there from the moment a driver is first spoken to until its first pictures are out. Still there at the next
+/// start means the driver took Orbyte down with it, and then the direct way stays off until you turn it on again.
+fn note() -> std::path::PathBuf {
+    crate::app::folder().join("direct-encoding.txt")
+}
+/// Did the direct way crash Orbyte? Ask once, at the start.
+pub fn crashed() -> bool {
+    let bad = std::fs::read_to_string(note()).is_ok_and(|t| t.trim() == env!("CARGO_PKG_VERSION"));
+    let _ = std::fs::remove_file(note());
+    bad
+}
+/// Give the direct way another chance.
+pub fn forgive() {
+    OFF.store(false, Relaxed);
+}
+
+/// The graphics card's own encoder, without Windows in between. None when it isn't NVIDIA or AMD.
+fn open_card(g: &Gpu, set: &Settings, textures: &[ID3D11Texture2D]) -> std::result::Result<Option<(&'static str, Box<dyn Card>)>, String> {
+    let want = card::Want { w: set.w, h: set.h, fps: set.fps, kbps: set.kbps, codec: set.codec, key_secs: set.key_secs, bframes: set.bframes, effort: match set.effort { None => Effort::Balanced, Some(e) if e < 50 => Effort::Light, _ => Effort::Best } };
+    let (dev, tex): (_, Vec<_>) = (g.dev.as_raw(), textures.iter().map(|t| t.as_raw()).collect());
+    // Drivers live in Windows' own folder, and nowhere else is looked. It stays loaded: closing drivers is asking for trouble.
+    let lib = |name: PCWSTR| unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.map_err(|e| format!("the driver has no encoder part: {}", e.message()));
+    let find = |m, name: PCSTR| unsafe { GetProcAddress(m, name) }.ok_or("the driver is too old");
+    unsafe {
+        match g.vendor() {
+            0x10de => {
+                let m = lib(w!("nvEncodeAPI64.dll"))?;
+                let newest: unsafe extern "C" fn(*mut u32) -> i32 = std::mem::transmute(find(m, s!("NvEncodeAPIGetMaxSupportedVersion"))?);
+                let mut v = 0;
+                if newest(&mut v) != 0 || v < card::nvidia::NEEDS {
+                    return Err("the NVIDIA driver is too old for it. Version 531.61 or newer works".into());
+                }
+                let c = card::nvidia::Nvidia::open(std::mem::transmute::<_, card::nvidia::Create>(find(m, s!("NvEncodeAPICreateInstance"))?), dev, &tex, want)?;
+                Ok(Some(("NVIDIA NVENC", Box::new(c))))
+            }
+            0x1002 => {
+                let m = lib(w!("amfrt64.dll"))?;
+                let ask: unsafe extern "C" fn(*mut u64) -> i32 = std::mem::transmute(find(m, s!("AMFQueryVersion"))?);
+                let mut v = 0;
+                if ask(&mut v) != 0 {
+                    return Err("the AMD driver didn't answer".into());
+                }
+                let c = card::amd::Amd::open(std::mem::transmute::<_, card::amd::Init>(find(m, s!("AMFInit"))?), v, dev, &tex, want)?;
+                Ok(Some(("AMD AMF", Box::new(c))))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 impl Encoder {
-    pub fn new(g: &Gpu, set: Settings, out: Out, log: orbyte_core::Logger) -> Result<Encoder> {
+    /// None when there's no direct way here. `out` is handed back untouched if it doesn't work.
+    fn straight(g: &Gpu, set: Settings, out: Out, log: &orbyte_core::Logger) -> std::result::Result<Encoder, (Out, Option<String>)> {
+        if ![0x10de, 0x1002].contains(&g.vendor()) {
+            return Err((out, None));
+        }
+        let made = (|| {
+            let conv = Converter::new(g, None, set, false).map_err(|e| e.message())?;
+            let textures = (0..SLOTS).map(|_| nv12(g, &set, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0)).collect::<Result<Vec<_>>>().map_err(|e| e.message())?;
+            let _ = std::fs::write(note(), env!("CARGO_PKG_VERSION"));
+            let r = open_card(g, &set, &textures);
+            if !matches!(r, Ok(Some(_))) {
+                let _ = std::fs::remove_file(note()); // it said no, which is not a crash
+            }
+            Ok::<_, String>((conv, textures, r?.ok_or("no encoder")?))
+        })();
+        let (conv, textures, (name, card)) = match made {
+            Ok(m) => m,
+            Err(e) => return Err((out, Some(e))),
+        };
+        let bframes = card.bframes();
+        let free = Arc::new(Mutex::new((0..SLOTS).collect::<Vec<_>>()));
+        let desk = card::Desk {
+            key: Arc::new(AtomicBool::new(true)),
+            rate: Arc::new(AtomicU32::new(set.kbps)),
+            free: free.clone(),
+            order: Arc::new(Mutex::new(Order::new(if bframes > 0 { 2_000_000 / set.fps as u64 } else { 0 }))),
+        };
+        let (want_key, rate, order, failed) = (desk.key.clone(), desk.rate.clone(), desk.order.clone(), Arc::new(AtomicBool::new(false)));
+        let (tx, rx) = sync_channel(SLOTS);
+        let (f, log) = (failed.clone(), log.clone());
+        let (mut out, mut made) = (out, 0u32);
+        let thread = std::thread::Builder::new().name("encoder".into()).spawn(move || {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let r = card::run(card, set.codec, rx, desk, |dts, frame| {
+                made += 1;
+                if made == 60 {
+                    let _ = std::fs::remove_file(note());
+                }
+                out(dts, frame);
+            });
+            let _ = std::fs::remove_file(note());
+            if let Err(e) = r {
+                log(format!("{name} stopped: {e}"));
+                f.store(true, Relaxed);
+            }
+        });
+        match thread {
+            Ok(t) => Ok(Encoder { set, name: name.into(), direct: true, way: Some(Way::Direct(tx, textures, free)), thread: Some(t), conv, want_key, rate, order, skipped: Default::default(), failed }),
+            Err(e) => Err((Box::new(|_, _| {}), Some(e.to_string()))),
+        }
+    }
+
+    pub fn new(g: &Gpu, set: Settings, mut out: Out, log: orbyte_core::Logger) -> Result<Encoder> {
+        if set.hardware && set.direct && !OFF.load(Relaxed) {
+            match Encoder::straight(g, set, out, &log) {
+                Ok(e) => return Ok(e),
+                Err((o, why)) => {
+                    out = o;
+                    if let Some(e) = why {
+                        log(format!("Direct encoding isn't possible ({e}), so Windows does it"));
+                    }
+                }
+            }
+        }
         unsafe {
             let (mut token, mut mgr) = (0, None);
             MFCreateDXGIDeviceManager(&mut token, &mut mgr)?;
@@ -476,7 +641,7 @@ impl Encoder {
                     ("Processor (Microsoft H.264)".to_string(), setup(t, &mgr, &set, false)?, true)
                 }
             };
-            let conv = Converter::new(g, &mgr, set, cpu)?;
+            let conv = Converter::new(g, Some(&mgr), set, cpu)?;
             let (tx, rx) = sync_channel(6);
             let (want_key, skipped, failed) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)));
             let rate = Arc::new(AtomicU32::new(set.kbps));
@@ -493,12 +658,28 @@ impl Encoder {
                     }
                 })
                 .map_err(|_| windows::core::Error::from(E_NOTIMPL))?;
-            Ok(Encoder { set, name, tx: Some(tx), thread: Some(thread), conv, want_key, rate, order, skipped, failed })
+            Ok(Encoder { set, name, direct: false, way: Some(Way::Windows(tx)), thread: Some(thread), conv, want_key, rate, order, skipped, failed })
         }
     }
 
     /// Hand over a finished picture. Never waits: if the encoder is behind, the frame is skipped.
     pub fn frame(&self, g: &Gpu, pic: &Target, us: u64) -> Result<()> {
+        if let Some(Way::Direct(tx, textures, free)) = &self.way {
+            let Some(i) = free.lock().unwrap().pop() else {
+                self.skipped.fetch_add(1, Relaxed);
+                return Ok(());
+            };
+            if let Err(e) = self.conv.blit(pic, &textures[i], 0) {
+                free.lock().unwrap().push(i);
+                return Err(e);
+            }
+            unsafe { g.ctx.Flush() }; // so the graphics card starts on it now
+            let mut o = self.order.lock().unwrap();
+            if tx.try_send((i, us)).is_ok() {
+                o.put(us);
+            }
+            return Ok(());
+        }
         let Some(s) = self.conv.sample(g, pic)? else {
             self.skipped.fetch_add(1, Relaxed);
             return Ok(());
@@ -509,8 +690,9 @@ impl Encoder {
         }
         // Noted first: the encoder may be done with it before this returns.
         let mut o = self.order.lock().unwrap();
-        match self.tx.as_ref().map(|t| t.try_send(Send2(s))) {
-            Some(Err(TrySendError::Full(_))) => {
+        let Some(Way::Windows(tx)) = &self.way else { return Ok(()) };
+        match tx.try_send(Send2(s)) {
+            Err(TrySendError::Full(_)) => {
                 self.skipped.fetch_add(1, Relaxed);
             }
             _ => o.put(us),
@@ -527,11 +709,25 @@ impl Encoder {
     pub fn failed(&self) -> bool {
         self.failed.load(Relaxed)
     }
+    /// It failed. If this was the direct way, use Windows' from now on. Says whether there's still that to try.
+    pub fn give_up(&self) -> bool {
+        if self.direct {
+            OFF.store(true, Relaxed);
+        }
+        self.direct
+    }
 }
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        self.tx = None; // the thread finishes what it has, then stops
+        // The textures outlive the thread, because the driver may still be reading one.
+        let _textures = match self.way.take() {
+            Some(Way::Direct(tx, t, _)) => {
+                drop(tx);
+                Some(t)
+            }
+            _ => None,
+        }; // the thread finishes what it has, then stops
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

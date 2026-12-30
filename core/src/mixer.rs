@@ -4,14 +4,29 @@ use crate::state::Channel;
 use std::collections::{HashMap, VecDeque};
 
 /// Captured sound waiting to be mixed. Capture threads push, the mixer pulls.
+///
+/// A microphone has its own clock, which runs a hair faster or slower than the PC's. Over an hour that adds up to
+/// a tenth of a second or more. So the amount waiting is watched, and when it creeps away from where it should be,
+/// the sound is played up to 0.05% faster or slower until it's back. Nobody can hear that.
 #[derive(Default)]
 pub struct Feed {
     q: VecDeque<f32>,
     primed: bool,
+    /// How much usually waits, in samples for each side.
+    usual: f64,
+    /// Speed difference right now: 0 most of the time, and then samples pass through untouched.
+    bend: f64,
+    /// Where between two samples it is, and the sample before.
+    part: f64,
+    last: [f32; 2],
 }
 /// Buffered before playing (hides capture jitter), and the most kept (stops latency growing).
 pub const PRIME: usize = 48 * 40 * 2;
 const MAX: usize = 48 * 200 * 2;
+/// What should be waiting, and how far off is worth doing something about (6 ms), in samples for each side.
+const LEVEL: f64 = (PRIME / 2 + 240) as f64;
+const OFF: f64 = 288.0;
+const BEND: f64 = 0.0005;
 
 impl Feed {
     pub fn push(&mut self, pcm: &[f32]) {
@@ -25,6 +40,22 @@ impl Feed {
         if !self.primed && self.q.len() < PRIME.max(out.len()) {
             return;
         }
+        if !self.primed {
+            (self.usual, self.bend, self.part) = (LEVEL, 0.0, 0.0);
+        }
+        // Sound arrives in lumps, so go by the average over a few seconds.
+        self.usual += ((self.q.len() / 2) as f64 - self.usual) / 200.0;
+        let off = self.usual - LEVEL;
+        if self.bend == 0.0 && off.abs() > OFF {
+            self.bend = BEND * off.signum();
+        }
+        if self.bend != 0.0 {
+            let done = off * self.bend <= 0.0; // back where it should be
+            if !done || self.part != 0.0 {
+                return self.bent(out, done);
+            }
+            self.bend = 0.0;
+        }
         self.primed = self.q.len() >= out.len();
         let n = self.q.len().min(out.len());
         let (a, b) = self.q.as_slices();
@@ -32,7 +63,46 @@ impl Feed {
         out[..cut].copy_from_slice(&a[..cut]);
         out[cut..n].copy_from_slice(&b[..n - cut]);
         out[n..].fill(0.0);
+        if n > 0 {
+            self.last = [self.q[n - 2], self.q[n - 1]];
+        }
         self.q.drain(..n);
+    }
+
+    /// The same at a slightly different speed, with a smooth curve through the samples. `done` goes back to ordinary
+    /// playing at the first place where that can't be heard: exactly on a sample.
+    fn bent(&mut self, out: &mut [f32], mut done: bool) {
+        let (step, have) = (1.0 + self.bend, self.q.len() / 2);
+        let mut at = self.part;
+        for (i, o) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let n = at as usize;
+            if n + 2 >= have {
+                // Ran dry. Carry on when there's enough again.
+                out[i * 2..].fill(0.0);
+                self.q.clear();
+                self.primed = false;
+                return;
+            }
+            let t = (at - n as f64) as f32;
+            for (s, o) in o.iter_mut().enumerate() {
+                let x = |k: usize| self.q[(n + k) * 2 + s];
+                let (a, b, c, d) = (if n == 0 { self.last[s] } else { self.q[(n - 1) * 2 + s] }, x(0), x(1), x(2));
+                *o = if t == 0.0 { b } else { b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a))) };
+            }
+            let to = at + if self.bend == 0.0 { 1.0 } else { step };
+            if done && self.bend != 0.0 && to.round() != at.round() && (to - to.round()).abs() <= BEND {
+                (at, self.bend) = (to.round(), 0.0);
+                done = false;
+            } else {
+                at = to;
+            }
+        }
+        let n = at as usize;
+        if n > 0 {
+            self.last = [self.q[n * 2 - 2], self.q[n * 2 - 1]];
+        }
+        self.q.drain(..n * 2);
+        self.part = if self.bend == 0.0 { 0.0 } else { at - n as f64 };
     }
 }
 
@@ -208,6 +278,41 @@ mod tests {
         f.pull(&mut b);
         assert_eq!(b.last(), Some(&0.0)); // too little sound: the rest is silence
         assert_eq!(loudest(&[0.1, -0.9, 0.2, 0.0, 0.0, 0.0, 0.0, 0.3, 0.4, -0.95]), 0.95);
+    }
+    /// Two hours with a microphone whose clock is off, in lumps the size Windows gives them.
+    #[test]
+    fn a_wrong_clock_never_adds_up() {
+        for ppm in [-300.0, -40.0, 0.0, 60.0, 300.0] {
+            let (mut f, mut sent, mut n, mut last) = (Feed::default(), 0f64, 0u64, 0f32);
+            let (mut worst, mut jump, mut quiet, mut same) = ((f64::MAX, 0f64), 0f32, 0, true);
+            let mut b = [0.0; 2048];
+            for block in 0..(2 * 3600 * 48000 / 1024u64) {
+                sent += 1024.0 / 48000.0;
+                while (n + 480) as f64 / (48000.0 * (1.0 + ppm / 1e6)) <= sent {
+                    let l: Vec<f32> = (n..n + 480).flat_map(|i| [((i % 480) as f32 * std::f32::consts::TAU / 480.0 * 4.0).sin() * 0.5; 2]).collect();
+                    n += 480;
+                    f.push(&l);
+                }
+                let was = f.primed;
+                f.pull(&mut b);
+                if !was || block < 200 {
+                    last = b[2046];
+                    quiet += (block > 200) as u32;
+                    continue;
+                }
+                same &= f.bend == 0.0 || block < 60 * 47; // the first minute may settle
+                for s in b.as_chunks::<2>().0 {
+                    jump = jump.max((s[0] - last).abs());
+                    last = s[0];
+                }
+                let wait = f.q.len() as f64 / 96.0;
+                worst = (worst.0.min(wait), worst.1.max(wait));
+            }
+            assert_eq!(quiet, 0, "{ppm}: it ran dry");
+            assert!(worst.1 - worst.0 < 40.0 && worst.1 < 60.0, "{ppm}: {worst:?} ms waiting");
+            assert!(jump < 0.0265, "{ppm}: a click of {jump}"); // the tone itself moves 0.0262 at most
+            assert_eq!(same, ppm == 0.0, "{ppm}: a right clock is left alone");
+        }
     }
     #[test]
     fn converts_to_48k_stereo() {

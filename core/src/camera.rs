@@ -159,7 +159,7 @@ mod tests {
         (a as i32 - b).abs() <= 2
     }
     #[test]
-    fn colours_come_out_right() {
+    fn colors_come_out_right() {
         // BT.709 limited range values for blue, green, red, white
         for (p, y, u, v) in [([255, 0, 0, 255], 32, 240, 118), ([0, 255, 0, 255], 173, 42, 26), ([0, 0, 255, 255], 63, 102, 240), ([255, 255, 255, 255], 235, 128, 128)] {
             let mut o = [0; 6];

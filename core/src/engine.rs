@@ -168,7 +168,7 @@ impl Ramp {
     }
 }
 
-/// Audio time-stretch session (only while ramping, plus a short hand-back afterwards).
+/// Audio time-stretch session (only while ramping, plus a short hand-back afterward).
 struct Xcode {
     t: crate::stretch::Transcoder,
     next_ts: f64,
@@ -535,7 +535,7 @@ impl Engine {
             self.filler_override = filler.or(self.filler_override.take());
         } else if ms > prev {
             // Adding delay. Viewers' output continues at the same pace, so any catch-up slack
-            // counts towards the new delay.
+            // counts toward the new delay.
             let extra = ms - prev;
             if self.slack_ms >= extra {
                 self.slack_ms -= extra;
@@ -1125,7 +1125,7 @@ impl Engine {
                     ts += self.audio_adjust;
                 }
                 if ts <= self.last_out[k] {
-                    continue; // would go backwards: drop
+                    continue; // would go backward: drop
                 }
             } else {
                 ts = ts.max(self.last_out[k]).max(0);
