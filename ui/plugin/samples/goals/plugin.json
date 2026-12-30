@@ -13,7 +13,7 @@
   "settings": [
     { "id": "currency", "label": "Count tips in", "type": "choice", "value": "USD", "options": ["USD", "EUR", "GBP", "CAD", "AUD", "NZD", "BRL", "MXN", "JPY", "INR", "SEK", "NOK", "DKK", "PLN", "CHF"], "note": "Tips in other currencies are listed in the dock, so you can add them yourself" },
     { "id": "say", "label": "Say in chat when a goal is reached", "type": "switch", "value": true },
-    { "id": "color", "label": "Bar colour", "type": "color", "value": "#2f7bff" }
+    { "id": "color", "label": "Bar color", "type": "color", "value": "#2f7bff" }
   ],
   "actions": [{ "id": "add", "label": "Add 1 to your own counts" }]
 }

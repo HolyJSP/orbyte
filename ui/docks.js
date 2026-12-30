@@ -38,7 +38,7 @@ const Docks=(()=>{
     const e=document.createElement('section'),own=g;e.className='group';e._g=own;e.style.flex=`${g.w||1} 1 0`;
     if(g.tabs.some(id=>hid.has(id))){const tabs=g.tabs.filter(id=>!hid.has(id));g={...g,tabs,active:tabs.includes(g.active)?g.active:tabs[0]}}
     const hd=document.createElement('div');hd.className='ghead';hd.append(tabs(g));if(D[g.active].tools)hd.append(D[g.active].tools);
-    const m=document.createElement('button');m.className='ic';m.dataset.dockmenu=g.active;m.setAttribute('aria-label',D[g.active].name+' options');m.setAttribute('aria-haspopup','menu');m.innerHTML=ic('more',16);if(!flat)hd.append(m);
+    const m=document.createElement('button');m.className='ic';m.dataset.dockmenu=g.active;m.setAttribute('aria-label',D[g.active].name+' options');m.setAttribute('aria-haspopup','menu');m.title='Dock options';m.innerHTML=ic('chev',16);if(!flat)hd.append(m);
     const bd=document.createElement('div');bd.className='gbody';bd.append(D[g.active].el);e.append(hd,bd);return e}
   function build(n){
     if(n.tabs)return group(n);

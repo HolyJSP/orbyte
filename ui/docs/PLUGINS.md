@@ -131,7 +131,7 @@ stop(); // when you no longer care
 | `action` | None | `id` of your action |
 | `settings` | None | All settings, after a change |
 | `storage` | None | Everything saved, after any of your pages changed it |
-| `theme` | None | The colours, after the theme changed |
+| `theme` | None | The colors, after the theme changed |
 | `message` | None | In overlays only: what `overlay.send` sent |
 
 The kinds of activity are `follow`, `sub`, `resub`, `member`, `gift`, `cheer`, `tip`, `superchat`, `raid` and `redeem`.
@@ -183,7 +183,7 @@ Orbyte draws the form, saves the answers and tells every part of your plugin abo
   { "id": "goal", "label": "Goal", "type": "number", "value": 10, "min": 1, "max": 100 },
   { "id": "loud", "label": "Play a sound", "type": "switch", "value": true },
   { "id": "side", "label": "Side", "type": "choice", "value": "Left", "options": ["Left", "Right"] },
-  { "id": "color", "label": "Colour", "type": "color", "value": "#2f7bff", "note": "Behind the text" }
+  { "id": "color", "label": "Color", "type": "color", "value": "#2f7bff", "note": "Behind the text" }
 ]
 ```
 
@@ -211,7 +211,7 @@ Add this to a panel and buttons, inputs and text follow the streamer's theme:
 <link rel="stylesheet" href="/sdk.css">
 ```
 
-To use the colours yourself, there are CSS variables: `--orbyte-background`, `--orbyte-panel`, `--orbyte-field`, `--orbyte-hover`, `--orbyte-line`, `--orbyte-text`, `--orbyte-muted`, `--orbyte-accent`, `--orbyte-button`, `--orbyte-on-button`, `--orbyte-live`, `--orbyte-warning`, `--orbyte-radius` and `--orbyte-font`.
+To use the colors yourself, there are CSS variables: `--orbyte-background`, `--orbyte-panel`, `--orbyte-field`, `--orbyte-hover`, `--orbyte-line`, `--orbyte-text`, `--orbyte-muted`, `--orbyte-accent`, `--orbyte-button`, `--orbyte-on-button`, `--orbyte-live`, `--orbyte-warning`, `--orbyte-radius` and `--orbyte-font`.
 
 Give a button the class `primary` for the filled style, and wrap things in `class="row"` to put them side by side. Docks can be narrow, so check your panel at about 250 pixels wide.
 
