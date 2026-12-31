@@ -150,8 +150,8 @@ pub struct Mixed {
     pub rec: Vec<f32>,
     /// Each sound by itself, after its effects and fader. Only when asked for.
     pub each: Vec<(String, Vec<f32>)>,
-    /// (channel id, peak 0..1)
-    pub peaks: Vec<(String, f32)>,
+    /// (channel id, peak 0..1 on the left and right)
+    pub peaks: Vec<(String, [f32; 2])>,
 }
 
 /// Fader position to gain: the same curve the interface shows (100 is 0 dB, 0 is off).
@@ -159,8 +159,8 @@ pub fn fader(v: f32) -> f32 {
     if v < 1.0 { 0.0 } else { crate::dsp::db((v.min(100.0) - 100.0) * 0.6) }
 }
 
-/// The highest sample. Eight at a time, which the processor can do in one go.
-fn loudest(b: &[f32]) -> f32 {
+/// The highest sample on the left and on the right. Eight at a time, which the processor can do in one go.
+fn loudest(b: &[f32]) -> [f32; 2] {
     let mut top = [0f32; 8];
     let (all, rest) = b.as_chunks::<8>();
     for c in all {
@@ -169,7 +169,11 @@ fn loudest(b: &[f32]) -> f32 {
             top[i] = if v > top[i] { v } else { top[i] };
         }
     }
-    top.into_iter().chain(rest.iter().map(|s| s.abs())).fold(0.0, f32::max)
+    let mut out = [0f32; 2];
+    for (i, v) in top.into_iter().enumerate().chain(rest.iter().map(|s| s.abs()).enumerate()) {
+        out[i % 2] = out[i % 2].max(v);
+    }
+    out
 }
 
 impl Mixer {
@@ -195,7 +199,7 @@ impl Mixer {
                 b.iter_mut().for_each(|s| *s *= to);
             }
             let peak = loudest(&b);
-            if c.mic && peak > 0.03 {
+            if c.mic && peak[0].max(peak[1]) > 0.03 {
                 self.voice_hold = (24000 / frames.max(1)) as u32; // half a second
             }
             for (bus, on) in [(&mut m.live, c.r.live), (&mut m.vod, c.r.live && c.r.vod), (&mut m.rec, c.r.rec)] {
@@ -206,7 +210,7 @@ impl Mixer {
             if split {
                 m.each.push((c.id.clone(), b));
             }
-            m.peaks.push((c.id.clone(), peak.min(1.0)));
+            m.peaks.push((c.id.clone(), peak.map(|p| p.min(1.0))));
         }
         m
     }
@@ -277,7 +281,7 @@ mod tests {
         f.primed = true;
         f.pull(&mut b);
         assert_eq!(b.last(), Some(&0.0)); // too little sound: the rest is silence
-        assert_eq!(loudest(&[0.1, -0.9, 0.2, 0.0, 0.0, 0.0, 0.0, 0.3, 0.4, -0.95]), 0.95);
+        assert_eq!(loudest(&[0.1, -0.9, 0.2, 0.0, 0.0, 0.0, 0.0, 0.3, 0.4, -0.95]), [0.4, 0.95]);
     }
     /// Two hours with a microphone whose clock is off, in lumps the size Windows gives them.
     #[test]

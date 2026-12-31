@@ -1665,6 +1665,7 @@ impl App {
                 self.send(l);
                 saved.map_err(|e| format!("Couldn't save the marks: {e}"))?;
             }
+            "veil" => studio.shared.veil_flip.store(true, Relaxed),
             "stop_replay" => {
                 let _ = studio.video.send(VideoMsg::Replay(None));
             }
@@ -2248,6 +2249,8 @@ impl App {
             "obs_import" => {
                 let file = if v["pick"] == true { self.files().add_filter("OBS scene collection", &["json"]).pick_file() } else { Some(PathBuf::from(text("path"))) };
                 let Some(file) = file else { return Ok(true) };
+                // A folder with overlays that weren't where OBS said.
+                let look = if v["look"] == true { let Some(d) = self.files().pick_folder() else { return Ok(true) }; Some(d) } else { None };
                 let d: Value = std::fs::read(&file).ok().and_then(|d| serde_json::from_slice(&d).ok()).ok_or("That file couldn't be read")?;
                 // Everything else is in OBS's profile, and its docks are in the program's own settings.
                 let base = file.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf()).unwrap_or_default();
@@ -2260,13 +2263,29 @@ impl App {
                 let got = |f: &str| serde_json::from_str(read(used.join(f)).trim_start_matches('\u{feff}')).unwrap_or(Value::Null);
                 let from = obs::Profile { basic: read(used.join("basic.ini")), app, service: got("service.json"), encoder: got("streamEncoder.json") };
                 backup(&self.latest);
-                let mut r = obs::import(&d, &from)?;
                 // The stream key stays here. The interface only hears which site it's for.
                 self.obs_site = obs::site(&from.service);
-                if let Some(x) = &self.obs_site {
-                    r["site"] = json!({ "kind": x["kind"], "name": x["name"], "had": accounts::secret(x["kind"].as_str().unwrap_or("")).is_some() });
-                }
-                self.send(json!({ "t": "obs", "d": r }));
+                let site = self.obs_site.as_ref().map(|x| json!({ "kind": x["kind"], "name": x["name"], "had": accounts::secret(x["kind"].as_str().unwrap_or("")).is_some() }));
+                // Looking for files can take a few seconds, so the window doesn't wait for it.
+                self.job(async move {
+                    tokio::task::spawn_blocking(move || {
+                        let wait = Duration::from_secs(if look.is_some() { 20 } else { 6 });
+                        let mut roots: Vec<PathBuf> = look.into_iter().chain(file.parent().map(PathBuf::from)).collect();
+                        let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
+                        for h in [Some(home.join("OneDrive")), std::env::var_os("OneDrive").map(PathBuf::from), Some(home)].into_iter().flatten() {
+                            roots.extend(["Desktop", "Downloads", "Documents", "Pictures", "Videos"].map(|f| h.join(f)));
+                        }
+                        let f = orbyte_core::find::Finder::new(roots, wait);
+                        let mut r = obs::import(&d, &from, &|p| f.find(p))?;
+                        if let Some(x) = site {
+                            r["site"] = x;
+                        }
+                        (r["path"], r["missing"]) = (json!(file.to_string_lossy()), json!(f.missing.borrow().len()));
+                        Ok(Some(json!({ "t": "obs", "d": r })))
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                });
             }
             "obs_key" => {
                 if let Some(x) = self.obs_site.take() {
@@ -2515,7 +2534,7 @@ impl App {
                 }
                 let [worst, total, rounds] = [0, 1, 2].map(|i| sh.work[i].swap(0, Relaxed));
                 let v = json!({
-                    "t": "status", "sites": sites, "delay": delay, "kbps": kbps, "ending": ending, "rate": sh.rate.iter().map(|r| r.load(Relaxed)).collect::<Vec<_>>(),
+                    "t": "status", "veil": sh.veil.load(Relaxed), "sites": sites, "delay": delay, "kbps": kbps, "ending": ending, "rate": sh.rate.iter().map(|r| r.load(Relaxed)).collect::<Vec<_>>(),
                     "dropped": sh.missed.load(Relaxed) + lost, "fps": f - frames, "cpu": pc.map(|p| p.round() as u32), "own": used.0 as f64 / 10.0, "ram": used.1, "work": total as f64 / rounds.max(1) as f64 / 1000.0, "worst": worst as f64 / 1000.0, "free": room, "lag": sh.lag.swap(0, Relaxed) as f64 / 1000.0,
                     "problems": *sh.problems.lock().unwrap(), "info": *sh.info.lock().unwrap(), "recError": recs.first(),
                 });

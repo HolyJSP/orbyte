@@ -2,9 +2,10 @@
 //!   release setup <owner/repo>     make the release key and release.cfg for a GitHub repository
 //!   release key                    make a release key (keep update-key.txt secret)
 //!   release manifest <zip> <url>   write dist/update.json for that zip
+//!   release list <file>...        write dist/SHA256SUMS.txt for those files, signed
 //!   release version                print this version
-use orbyte_core::update::{Manifest, new_key, public_key, sha256, sign};
-use std::fs;
+use orbyte_core::update::{Manifest, new_key, public_key, sha256, sign, sign_list, signer};
+use std::{fs, path::Path};
 
 fn key() -> Result<String, String> {
     let io = |e: std::io::Error| e.to_string();
@@ -46,7 +47,23 @@ fn main() -> Result<(), String> {
             fs::write("dist/update.json", serde_json::to_string_pretty(&m).unwrap()).map_err(io)?;
             println!("Wrote dist/update.json for version {version}");
         }
-        _ => return Err("Use: release setup <name/repository>, release key, or release manifest <zip> <url>".into()),
+        ["list", ref files @ ..] if !files.is_empty() => {
+            let secret = fs::read_to_string("update-key.txt").map_err(|_| "update-key.txt is missing. Run: build.bat key")?;
+            let mut list = String::new();
+            for f in files {
+                let name = Path::new(f).file_name().and_then(|n| n.to_str()).ok_or("That isn't a file")?;
+                list += &format!("{}  {name}\n", sha256(&fs::read(f).map_err(|e| format!("{f}: {e}"))?));
+            }
+            fs::write("dist/SHA256SUMS.txt", &list).map_err(io)?;
+            fs::write("dist/SHA256SUMS.txt.sig", sign_list(list.as_bytes(), &secret)?).map_err(io)?;
+            let signer = signer(&public_key(&secret)?)?;
+            fs::write("dist/orbyte-key.txt", &signer).map_err(io)?;
+            let notes = fs::read_to_string("RELEASE-NOTES.txt").unwrap_or_default().replace('\r', "");
+            let notes = notes.trim().lines().map(|l| format!("- {l}\n")).collect::<String>();
+            fs::write("dist/release-page.md", format!("{notes}\n## Check your download\n\nSHA-256 of each file:\n\n```\n{list}```\n\nOrbyte's public key. It's the same for every version:\n\n```\n{signer}```\n\nThe steps are in `CHECK-DOWNLOAD.md`, in the app's docs folder and the source.\n")).map_err(io)?;
+            print!("Wrote and signed dist/SHA256SUMS.txt\n{list}");
+        }
+        _ => return Err("Use: release setup <name/repository>, release key, release manifest <zip> <url>, or release list <file>...".into()),
     }
     Ok(())
 }

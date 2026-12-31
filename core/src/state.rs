@@ -66,6 +66,8 @@ pub struct State {
     /// Preview frames a second while another app is in front.
     #[serde(default = "thirty")]
     pub pfps: u32,
+    /// How the sound meters look and move.
+    pub vu: Vu,
     /// Stop drawing the interface and preview while a game covers them.
     #[serde(default = "yes")]
     pub eco: bool,
@@ -366,7 +368,7 @@ impl State {
     /// Would both make the same picture? Then only sound changed, and nothing needs drawing again.
     /// Every setting is named, so a new one can't be forgotten here.
     pub fn same_but_sound(&self, o: &State) -> bool {
-        let State { ch: _, scene, scenes, out, enc, codec, studio, split, vcam, trans, trans_ms, sting, auto, style, adapt, keep, clip, plug, kf, bframes, effort, pfps, eco, first: _, plain, direct: _ } = self;
+        let State { ch: _, scene, scenes, out, enc, codec, studio, split, vcam, trans, trans_ms, sting, auto, style, adapt, keep, clip, plug, kf, bframes, effort, pfps, vu: _, eco, first: _, plain, direct: _ } = self;
         *scene == o.scene && *scenes == o.scenes && *out == o.out && *enc == o.enc && *codec == o.codec && *studio == o.studio && *split == o.split && *vcam == o.vcam && *trans == o.trans && *trans_ms == o.trans_ms && *sting == o.sting
             && *auto == o.auto && *style == o.style && *adapt == o.adapt && *keep == o.keep && *clip == o.clip && *plug == o.plug && *kf == o.kf && *bframes == o.bframes && *effort == o.effort && *pfps == o.pfps && *eco == o.eco && *plain == o.plain
     }
@@ -385,6 +387,27 @@ impl State {
     /// How much later a camera is shown, in milliseconds. One camera has one delay, wherever it's used.
     pub fn camera_delay(&self, target: &str) -> u64 {
         self.scenes.iter().flat_map(|s| &s.src).filter(|s| s.target == target).filter_map(|s| s.opt["delay"].as_f64()).fold(0.0, f64::max).clamp(0.0, 500.0) as u64
+    }
+    /// Captured games and screens that hide Steam's overlay, and what's shown meanwhile: "" for the game standing
+    /// still, or a scene.
+    pub fn veiled(&self) -> Vec<(String, String)> {
+        let mut l: Vec<(String, String)> = vec![];
+        for s in self.scenes.iter().flat_map(|s| &s.src).filter(|s| s.target.starts_with("win:") || s.target.starts_with("mon:")) {
+            let to = match s.opt["steam"].as_str() {
+                Some("freeze") => "",
+                Some(k) => match k.strip_prefix("scene:") {
+                    // A scene that's gone, or one with the game in it, is no place to hide.
+                    Some(id) if self.scenes.iter().any(|c| c.id == id) => id,
+                    Some(_) => "",
+                    None => continue,
+                },
+                None => continue,
+            };
+            if !l.iter().any(|x| x.0 == s.target) {
+                l.push((s.target.clone(), to.into()));
+            }
+        }
+        l
     }
     /// Seconds of finished video to hold for clips and replays.
     pub fn hold(&self) -> u64 {
@@ -428,6 +451,37 @@ impl State {
         }
         walk(&by, scene, vertical, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], 0, 1.0, None, &mut out);
         out
+    }
+}
+
+/// Sound meters: how fast they fall, and whether they stay smooth while another app is in front.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Vu {
+    pub fall: String,
+    pub smooth: bool,
+}
+impl Default for Vu {
+    fn default() -> Vu {
+        Vu { fall: "fast".into(), smooth: true }
+    }
+}
+impl Vu {
+    /// dB a second.
+    pub fn fall(&self) -> f32 {
+        match self.fall.as_str() { "slow" => 12.0, "medium" => 24.0, _ => 48.0 }
+    }
+    /// Microseconds between pictures of the meters. `page` means the page draws them, which costs more.
+    pub fn every(&self, away: bool, busy: bool, page: bool) -> u64 {
+        if busy || away && !self.smooth {
+            95_000
+        } else if away {
+            30_000
+        } else if page {
+            28_000
+        } else {
+            18_000
+        }
     }
 }
 
@@ -499,6 +553,15 @@ mod tests {
         assert_eq!(s.quads(&s.studio.scene, false)[0].rect[0], 0.5);
     }
 
+    #[test]
+    fn which_games_hide_the_steam_overlay() {
+        let st = |a: &str| -> State { serde_json::from_str(&format!(r##"{{"scene":"a","scenes":[{{"id":"a","name":"A","src":[{{"id":"g","type":"window","name":"G","target":"win:cs2.exe|SDL_app|CS2","l":[0,0,9,9],"v":[0,0,9,9],"on":true,"opt":{a}}}]}},{{"id":"b","name":"B","src":[]}}]}}"##)).unwrap() };
+        let one = |to: &str| vec![("win:cs2.exe|SDL_app|CS2".to_string(), to.to_string())];
+        assert_eq!(st(r#"{"steam":"freeze"}"#).veiled(), one(""));
+        assert_eq!(st(r#"{"steam":"scene:b"}"#).veiled(), one("b"));
+        assert_eq!(st(r#"{"steam":"scene:gone"}"#).veiled(), one(""));
+        assert!(st(r#"{"steam":""}"#).veiled().is_empty() && st("{}").veiled().is_empty());
+    }
     #[test]
     fn only_quiet_pages_sleep() {
         let page = |kind: &str, url: &str, opt| super::Page { id: "a".into(), kind: kind.into(), url: url.into(), w: 1, h: 1, css: String::new(), opt };

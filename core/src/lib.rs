@@ -38,9 +38,12 @@ pub mod sites;
 pub mod speed;
 pub mod standin;
 pub mod state;
+pub mod find;
+pub mod guard;
 pub mod stretch;
 pub mod twitch;
 pub mod update;
 
 /// Log sink shared across tasks.
 pub type Logger = std::sync::Arc<dyn Fn(String) + Send + Sync>;
+pub mod veil;

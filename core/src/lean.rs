@@ -14,48 +14,47 @@ struct Bar {
     v: f32,
     top: f32,
     top_at: u64,
-    hot_at: u64,
 }
-/// What the meters show. Bars jump up, fall smoothly and leave a mark at the loudest moment.
+/// What the meters show, left and right. Bars jump up, fall at a steady number of dB a second and leave a mark at
+/// the loudest moment.
 #[derive(Default)]
 pub struct Meters {
-    bars: HashMap<String, Bar>,
+    bars: HashMap<String, ([Bar; 2], u64)>,
     at: u64,
 }
 impl Meters {
-    /// New peaks, by channel, at `us`. Says whether anything looks different now, and who just got too loud.
-    pub fn step(&mut self, us: u64, peaks: &HashMap<String, f32>) -> (bool, Vec<String>) {
-        let turns = (us.saturating_sub(self.at) as f32 / 45_000.0).min(20.0);
+    /// New peaks, by channel, at `us`. `fall` is in dB a second. Says whether anything looks different now, and who
+    /// just got too loud.
+    pub fn step(&mut self, us: u64, peaks: &HashMap<String, [f32; 2]>, fall: f32) -> (bool, Vec<String>) {
+        let drop = fall / 54.0 * (us.saturating_sub(self.at) as f32 / 1e6).min(1.0);
         self.at = us;
         let (mut moved, mut hot) = (false, vec![]);
-        self.bars.retain(|k, b| peaks.contains_key(k) || b.v > 0.0 || b.top > 0.0);
+        self.bars.retain(|k, b| peaks.contains_key(k) || b.0.iter().any(|b| b.v > 0.0 || b.top > 0.0));
         for (k, p) in peaks {
             if !self.bars.contains_key(k) {
-                self.bars.insert(k.clone(), Bar::default());
+                self.bars.insert(k.clone(), Default::default());
             }
-            let b = self.bars.get_mut(k).unwrap();
-            let was = (loud(b.v), b.top);
-            b.v = (b.v * 0.86f32.powf(turns)).max(*p);
-            if b.v < 0.002 {
-                b.v = 0.0;
+            let (two, hot_at) = self.bars.get_mut(k).unwrap();
+            for (b, p) in two.iter_mut().zip(p) {
+                let was = (b.v, b.top);
+                b.v = (b.v - drop).max(loud(*p));
+                if b.v >= b.top {
+                    (b.top, b.top_at) = (b.v, us);
+                } else if us - b.top_at > 1_200_000 {
+                    b.top = b.v.max(b.top - 0.6 * drop);
+                }
+                moved |= (b.v - was.0).abs() > 0.002 || (b.top - was.1).abs() > 0.002;
             }
-            let n = loud(b.v);
-            if n >= b.top {
-                (b.top, b.top_at) = (n, us);
-            } else if us - b.top_at > 1_200_000 {
-                b.top = n.max(b.top - 0.025 * turns);
-            }
-            if *p >= 0.985 && us.saturating_sub(b.hot_at) > 2_000_000 {
-                b.hot_at = us;
+            if p[0].max(p[1]) >= 0.985 && us.saturating_sub(*hot_at) > 2_000_000 {
+                *hot_at = us;
                 hot.push(k.clone());
             }
-            moved |= (n - was.0).abs() > 0.004 || (b.top - was.1).abs() > 0.004;
         }
         (moved, hot)
     }
-    /// How far the bar and its mark reach, 0 to 1.
-    pub fn get(&self, id: &str) -> (f32, f32) {
-        self.bars.get(id).map_or((0.0, 0.0), |b| (loud(b.v), b.top))
+    /// How far each bar and its mark reach, 0 to 1.
+    pub fn get(&self, id: &str) -> [(f32, f32); 2] {
+        self.bars.get(id).map_or([(0.0, 0.0); 2], |b| b.0.map(|b| (b.v, b.top)))
     }
     pub fn clear(&mut self) {
         self.bars.clear();
@@ -132,41 +131,43 @@ impl Ease {
 mod tests {
     use super::*;
     use crate::look::Look;
-    fn peaks(v: f32) -> HashMap<String, f32> {
-        [("mic".to_string(), v)].into()
+    fn peaks(l: f32, r: f32) -> HashMap<String, [f32; 2]> {
+        [("mic".to_string(), [l, r])].into()
     }
     #[test]
-    fn bars_jump_up_and_fall_slowly() {
+    fn bars_jump_up_and_fall_steadily() {
         let mut m = Meters::default();
-        assert_eq!(m.step(45_000, &peaks(0.0)), (false, vec![]));
-        assert!(m.step(90_000, &peaks(0.5)).0);
-        let (a, top) = m.get("mic");
-        assert!((a - loud(0.5)).abs() < 1e-6 && a == top);
-        assert!(m.step(135_000, &peaks(0.0)).0);
-        let b = m.get("mic");
-        assert!((b.0 - loud(0.43)).abs() < 1e-4 && b.1 == top, "{b:?}"); // the mark waits
-        // Slower updates end up in the same place.
-        let mut s = Meters::default();
-        s.step(45_000, &peaks(0.5));
-        s.step(145_000, &peaks(0.0));
-        let mut t = Meters::default();
-        t.step(45_000, &peaks(0.5));
-        t.step(95_000, &peaks(0.0));
-        t.step(145_000, &peaks(0.0));
-        assert!((s.get("mic").0 - t.get("mic").0).abs() < 1e-4);
+        assert_eq!(m.step(45_000, &peaks(0.0, 0.0), 54.0), (false, vec![]));
+        assert!(m.step(90_000, &peaks(0.5, 0.1), 54.0).0);
+        let [(a, top), (b, _)] = m.get("mic");
+        assert!((a - loud(0.5)).abs() < 1e-6 && a == top && (b - loud(0.1)).abs() < 1e-6); // each side by itself
+        assert!(m.step(190_000, &peaks(0.0, 0.0), 54.0).0);
+        let b = m.get("mic")[0];
+        assert!((a - b.0 - 0.1).abs() < 1e-4 && b.1 == top, "{b:?}"); // 5.4 dB in a tenth of a second, and the mark waits
+        // Fewer updates end up in the same place.
+        let run = |gaps: &[u64]| {
+            let (mut m, mut t) = (Meters::default(), 45_000);
+            m.step(t, &peaks(0.5, 0.5), 48.0);
+            for g in gaps {
+                t += g;
+                m.step(t, &peaks(0.0, 0.0), 48.0);
+            }
+            m.get("mic")[1].0
+        };
+        assert!((run(&[200_000]) - run(&[20_000; 10])).abs() < 1e-4);
         // Silence ends with nothing to redraw.
         let mut last = true;
-        for i in 0..200 {
-            last = m.step(200_000 + i * 45_000, &peaks(0.0)).0;
+        for i in 0..300 {
+            last = m.step(200_000 + i * 20_000, &peaks(0.0, 0.0), 48.0).0;
         }
-        assert!(!last && m.get("mic") == (0.0, 0.0));
+        assert!(!last && m.get("mic") == [(0.0, 0.0); 2]);
     }
     #[test]
     fn too_loud_is_told_once() {
         let mut m = Meters::default();
-        assert_eq!(m.step(3_000_000, &peaks(1.0)).1, ["mic"]);
-        assert!(m.step(3_045_000, &peaks(1.0)).1.is_empty());
-        assert_eq!(m.step(5_100_000, &peaks(1.0)).1, ["mic"]);
+        assert_eq!(m.step(3_000_000, &peaks(0.1, 1.0), 48.0).1, ["mic"]);
+        assert!(m.step(3_045_000, &peaks(1.0, 1.0), 48.0).1.is_empty());
+        assert_eq!(m.step(5_100_000, &peaks(1.0, 0.0), 48.0).1, ["mic"]);
     }
     fn quad(id: &str, r: [f32; 4]) -> Quad {
         Quad { source: id.into(), kind: "screen".into(), target: id.into(), hue: String::new(), rect: r, clip: r, look: Look::default(), mask: None }

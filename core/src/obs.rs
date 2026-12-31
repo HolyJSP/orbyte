@@ -1,6 +1,7 @@
 //! Reads an OBS setup and turns it into Orbyte's: scenes, looks, sounds, hotkeys, video settings,
 //! transition, docks and the streaming site. What can't come over is listed with the reason.
 use serde_json::{Map, Value, json};
+use crate::find::Found;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -28,20 +29,38 @@ const COLORS: [&str; 6] = ["#E8B931", "#4FB6D8", "#D77BB4", "#9A86F2", "#E07A5F"
 
 /// One OBS source as (our kind, extra fields, its own size in pixels if known).
 type Got = (&'static str, Map<String, Value>, Option<(f64, f64)>);
+/// Where a file is now and how big its picture is, or None if it's gone.
+pub type Look<'a> = &'a dyn Fn(&str) -> Option<Found>;
 fn kind_of(x: &Value) -> String {
     let id = s(x, "versioned_id").trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches("_v").to_string();
     if id.is_empty() { s(x, "id").to_string() } else { id }
 }
-/// The source, or why it can't come over.
-fn source(x: &Value, canvas: (f64, f64)) -> Result<Got, &'static str> {
+/// The source, or why it can't come over. `note` says what happened to its file.
+fn source(x: &Value, canvas: (f64, f64), find: Look, note: &mut Option<String>) -> Result<Got, &'static str> {
     let set = &x["settings"];
+    let mut file = |p: &str| -> (String, Option<(f64, f64)>) {
+        match find(p) {
+            Some(f) => {
+                if f.moved {
+                    *note = Some(format!("Its file had moved. Using {}", f.path));
+                }
+                (f.path, f.size)
+            }
+            None => {
+                *note = Some(format!("Its file is missing: {p}"));
+                (p.to_string(), None)
+            }
+        }
+    };
     let m = |v: Value| v.as_object().cloned().unwrap_or_default();
+    // OBS leaves Steam's overlay out of a captured game unless it was told not to.
+    let opt = if s(x, "id") == "game_capture" && set["capture_overlays"] != true { json!({ "steam": "freeze" }) } else { json!({}) };
     Ok(match kind_of(x).as_str() {
         // OBS and Windows name screens differently, so this points at the main one.
         "monitor_capture" => ("screen", m(json!({ "target": "mon:main" })), Some(canvas)),
         "window_capture" | "game_capture" => match window(s(set, "window")) {
-            Some((t, _)) => ("window", m(json!({ "target": t })), Some(canvas)),
-            None if s(x, "id") == "game_capture" => ("screen", m(json!({ "target": "mon:main" })), Some(canvas)),
+            Some((t, _)) => ("window", m(json!({ "target": t, "opt": opt })), Some(canvas)),
+            None if s(x, "id") == "game_capture" => ("screen", m(json!({ "target": "mon:main", "opt": opt })), Some(canvas)),
             None => return Err("No window was picked in OBS"),
         },
         "dshow_input" => {
@@ -49,27 +68,40 @@ fn source(x: &Value, canvas: (f64, f64)) -> Result<Got, &'static str> {
             let link = d.split_once(':').map_or(d, |p| p.1).replace("#3A", ":").replace("#22", "#");
             ("cam", m(json!({ "target": format!("cam:{link}") })), Some((1920.0, 1080.0)))
         }
-        "image_source" => ("image", m(json!({ "path": s(set, "file") })), None),
+        "image_source" => {
+            if s(set, "file").is_empty() {
+                return Err("No picture was picked in OBS");
+            }
+            let (p, size) = file(s(set, "file"));
+            ("image", m(json!({ "path": p })), size)
+        }
         // Only the first picture: Orbyte has no slideshow.
         "slideshow" => match first(&set["files"]) {
-            Some(p) => ("image", m(json!({ "path": p })), None),
+            Some(p) => {
+                let (p, size) = file(&p);
+                ("image", m(json!({ "path": p })), size)
+            }
             None => return Err("The slideshow has no pictures"),
         },
         "ffmpeg_source" | "vlc_source" => {
             let p = if kind_of(x) == "vlc_source" { first(&set["playlist"]) } else { Some(s(set, "local_file").to_string()).filter(|p| !p.is_empty() && set["is_local_file"] != false) };
             let Some(p) = p else { return Err("It plays from a web address or has no file") };
             let hold = set["clear_on_media_end"] == false;
-            ("video", m(json!({ "opt": { "path": p, "loop": set["looping"].as_bool().or(set["loop"].as_bool()).unwrap_or(false), "sound": x["muted"] != true, "end": if hold { "hold" } else { "hide" } } })), Some(canvas))
+            let (p, size) = file(&p);
+            ("video", m(json!({ "opt": { "path": p, "loop": set["looping"].as_bool().or(set["loop"].as_bool()).unwrap_or(false), "sound": x["muted"] != true, "end": if hold { "hold" } else { "hide" } } })), size.or(Some(canvas)))
         }
-        "text_gdiplus" | "text_ft2_source" => ("text", m(json!({ "text": s(set, "text"), "hue": hex(&set["color"]).or(hex(&set["color1"])).unwrap_or("#ffffff".into()) })), None),
+        "text_gdiplus" | "text_ft2_source" => ("text", m(json!({ "text": s(set, "text"), "hue": hex(&set["color"]).or(hex(&set["color1"])).unwrap_or("#ffffff".into()) })), Some(words(set))),
         "color_source" => ("bg", m(json!({ "hue": hex(&set["color"]).unwrap_or("#000000".into()) })), Some((f(&set["width"], canvas.0), f(&set["height"], canvas.1)))),
         "browser_source" => {
             let (w, h) = (f(&set["width"], 800.0), f(&set["height"], 600.0));
-            if set["is_local_file"].as_bool() == Some(true) {
-                let p = s(set, "local_file");
+            // An overlay on this PC: picked as a file, or typed as an address that starts with file://
+            let own = set["is_local_file"].as_bool() == Some(true);
+            if own || s(set, "url").starts_with("file:///") {
+                let p = s(set, if own { "local_file" } else { "url" });
                 if p.is_empty() {
                     return Err("No file was picked in OBS");
                 }
+                let (p, _) = file(p);
                 return Ok(("browser", m(json!({ "opt": { "from": "file", "file": p }, "w": w as u32, "h": h as u32, "css": s(set, "css") })), Some((w, h))));
             }
             ("browser", m(json!({ "url": s(set, "url"), "w": w as u32, "h": h as u32, "css": s(set, "css") })), Some((w, h)))
@@ -77,6 +109,17 @@ fn source(x: &Value, canvas: (f64, f64)) -> Result<Got, &'static str> {
         "scene" | "group" => ("scene", m(json!({ "ref": s(x, "name") })), Some((f(&set["cx"], canvas.0), f(&set["cy"], canvas.1)))),
         _ => return Err("Orbyte has no source like it"),
     })
+}
+/// About how big OBS draws a text: it saves the font, not the result.
+fn words(set: &Value) -> (f64, f64) {
+    if set["extents"] == true {
+        return (f(&set["extents_cx"], 100.0).max(1.0), f(&set["extents_cy"], 100.0).max(1.0));
+    }
+    let size = f(&set["font"]["size"], 36.0).clamp(4.0, 1000.0);
+    let lines: Vec<&str> = s(set, "text").lines().collect();
+    let long = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0).max(1) as f64;
+    let edge = if set["outline"] == true { f(&set["outline_size"], 2.0) * 2.0 } else { 0.0 };
+    (long * size * 0.52 + size * 0.3 + edge, lines.len().max(1) as f64 * size * 1.15 + edge)
 }
 fn first(l: &Value) -> Option<String> {
     l.as_array()?.iter().map(|x| s(x, "value")).find(|p| !p.is_empty()).map(str::to_string)
@@ -127,11 +170,13 @@ fn look(x: &Value, it: &Value, own: Option<(f64, f64)>, left: &mut Vec<String>) 
 }
 const AUDIO: [&str; 14] = ["noise_suppress_filter", "noise_gate_filter", "compressor_filter", "limiter_filter", "gain_filter", "basic_eq_filter", "vst_filter", "expander_filter", "upward_compressor_filter", "invert_polarity_filter", "async_delay_filter", "noise_suppress_filter_rnnoise", "nvidia_audiofx_filter", "eq_filter"];
 
-/// Where an item sits, in percent of the picture.
-fn place(it: &Value, own: Option<(f64, f64)>, canvas: (f64, f64)) -> [f64; 4] {
+/// Where an item sits, in percent of the picture. `exact` says that `own` is its real size and not a guess.
+fn place(it: &Value, own: Option<(f64, f64)>, exact: bool, canvas: (f64, f64)) -> [f64; 4] {
     let (px, py) = (f(&it["pos"]["x"], 0.0), f(&it["pos"]["y"], 0.0));
-    let (mut w, mut h) = if f(&it["bounds_type"], 0.0) > 0.0 {
-        (f(&it["bounds"]["x"], canvas.0), f(&it["bounds"]["y"], canvas.1))
+    let kind = f(&it["bounds_type"], 0.0) as i64;
+    let boxed = (f(&it["bounds"]["x"], canvas.0), f(&it["bounds"]["y"], canvas.1));
+    let (mut w, mut h) = if kind > 0 {
+        boxed
     } else {
         // Text and pictures don't store their size, so guess something sensible.
         let (w, h) = own.unwrap_or((canvas.0 * 0.3, canvas.1 * 0.12));
@@ -150,7 +195,19 @@ fn place(it: &Value, own: Option<(f64, f64)>, canvas: (f64, f64)) -> [f64; 4] {
     let dy = flip("y") * if a & 4 != 0 { h / 2.0 } else if a & 8 != 0 { -h / 2.0 } else { 0.0 };
     let (sin, cos) = f(&it["rot"], 0.0).to_radians().sin_cos();
     let (x, y) = (px + dx * cos - dy * sin - w / 2.0, py + dx * sin + dy * cos - h / 2.0);
-    [r1(x / canvas.0 * 100.0), r1(y / canvas.1 * 100.0), r1(w / canvas.0 * 100.0), r1(h / canvas.1 * 100.0)]
+    let mut r = [x, y, w, h];
+    // In a box, OBS keeps the shape: fit inside (2), cover (3), to the width (4), to the height (5), or its own
+    // size unless that's too big (6). 1 is stretch. Then it's lined up inside the box.
+    if let (2..=6, true, Some((ow, oh))) = (kind, exact, own) {
+        let ow = (ow - f(&it["crop_left"], 0.0) - f(&it["crop_right"], 0.0)).max(1.0);
+        let oh = (oh - f(&it["crop_top"], 0.0) - f(&it["crop_bottom"], 0.0)).max(1.0);
+        let (kw, kh) = (w / ow, h / oh);
+        let k = match kind { 2 => kw.min(kh), 3 => kw.max(kh), 4 => kw, 5 => kh, _ => kw.min(kh).min(1.0) };
+        let b = it["bounds_align"].as_u64().unwrap_or(0);
+        let line = |room: f64, near: bool, far: bool| if near { 0.0 } else if far { room } else { room / 2.0 };
+        r = [x + line(w - ow * k, b & 1 != 0, b & 2 != 0), y + line(h - oh * k, b & 4 != 0, b & 8 != 0), ow * k, oh * k];
+    }
+    [r1(r[0] / canvas.0 * 100.0), r1(r[1] / canvas.1 * 100.0), r1(r[2] / canvas.0 * 100.0), r1(r[3] / canvas.1 * 100.0)]
 }
 
 /// A first guess for the vertical picture: big things in the middle, the rest near where they were.
@@ -319,8 +376,10 @@ fn tracks(p: &Profile) -> [u64; 3] {
 }
 
 /// Returns `{name, scene, scenes, ch, set, keys, docks, trans, left}` for the interface.
-pub fn import(d: &Value, p: &Profile) -> Result<Value, String> {
-    let canvas = canvas(&p.basic).unwrap_or((1920.0, 1080.0));
+pub fn import(d: &Value, p: &Profile, find: Look) -> Result<Value, String> {
+    // Newer versions of OBS say which canvas size the positions are for.
+    let own = Some((f(&d["resolution"]["x"], 0.0), f(&d["resolution"]["y"], 0.0))).filter(|(w, h)| *w >= 100.0 && *h >= 100.0);
+    let canvas = own.or(canvas(&p.basic)).unwrap_or((1920.0, 1080.0));
     let all: Vec<&Value> = d["sources"].as_array().into_iter().flatten().chain(d["groups"].as_array().into_iter().flatten()).collect();
     if all.is_empty() {
         return Err("That file isn't an OBS scene collection".into());
@@ -342,12 +401,17 @@ pub fn import(d: &Value, p: &Profile) -> Result<Value, String> {
         let canvas = if s(x, "id") == "group" { (f(&x["settings"]["cx"], canvas.0).max(1.0), f(&x["settings"]["cy"], canvas.1).max(1.0)) } else { canvas };
         let mut src = vec![];
         for it in x["settings"]["items"].as_array().into_iter().flatten() {
+            // What's in a group is listed again beside it, for old versions of OBS.
+            if it["group_item_backup"] == true {
+                continue;
+            }
             let name = s(it, "name");
             let Some(o) = by.get(name) else { continue };
             if sound(o, mix).is_some() {
                 continue;
             }
-            let (kind, mut m, own) = match source(o, canvas) {
+            let mut note = None;
+            let (kind, mut m, own) = match source(o, canvas, find, &mut note) {
                 Ok(g) => g,
                 Err(why) => {
                     left.insert(name.to_string(), why.into());
@@ -368,7 +432,11 @@ pub fn import(d: &Value, p: &Profile) -> Result<Value, String> {
             if !dress.is_empty() {
                 m.insert("look".into(), Value::Object(dress));
             }
-            let l = place(it, own, canvas);
+            if let Some(n) = note {
+                left.insert(name.to_string(), n);
+            }
+            let exact = ["image", "browser", "bg"].contains(&kind) || kind == "video" && own != Some(canvas);
+            let l = place(it, own, exact, canvas);
             m.extend(json!({ "type": kind, "name": name, "on": it["visible"].as_bool().unwrap_or(true), "l": l, "v": upright(kind, l) }).as_object().cloned().unwrap());
             src.push(Value::Object(m));
         }
@@ -472,6 +540,9 @@ pub fn canvas(text: &str) -> Option<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn here(p: &str) -> Option<Found> {
+        Some(Found { path: p.into(), ..Default::default() })
+    }
     #[test]
     fn brings_scenes_and_sounds_over() {
         let d = json!({ "name": "Main", "current_scene": "Game", "scene_order": [{ "name": "Game" }, { "name": "BRB" }],
@@ -490,7 +561,7 @@ mod tests {
             { "id": "browser_source", "name": "Alerts", "settings": { "url": "https://example.com/a", "width": 400, "height": 200 } },
             { "id": "color_source", "versioned_id": "color_source_v3", "name": "Red", "settings": { "color": 4278190335u32, "width": 1920, "height": 1080 } },
             { "id": "ffmpeg_source", "name": "Intro", "settings": {} } ] });
-        let v = import(&d, &Profile::default()).unwrap();
+        let v = import(&d, &Profile::default(), &here).unwrap();
         let g = &v["scenes"][0]["src"];
         assert_eq!((g[0]["target"].as_str().unwrap(), g[0]["l"].clone()), ("win:cs2.exe|SDL_app|Counter-Strike 2", json!([0.0, 0.0, 100.0, 100.0])));
         assert_eq!((g[1]["target"].as_str().unwrap(), g[1]["l"].clone()), ("cam:\\\\?\\usb#vid_1#x", json!([75.0, 75.0, 25.0, 25.0])));
@@ -503,7 +574,62 @@ mod tests {
         let st: crate::state::State = serde_json::from_value(json!({ "scene": "obs1", "scenes": v["scenes"] })).unwrap();
         assert!(st.quads("obs1", false).len() >= 3 && st.pages().len() == 1);
         assert_eq!(canvas("[Video]\nBaseCX=2560\r\nBaseCY=1440\n"), Some((2560.0, 1440.0)));
-        assert!(import(&json!({}), &Profile::default()).is_err());
+        assert!(import(&json!({}), &Profile::default(), &here).is_err());
+    }
+
+    #[test]
+    fn overlays_land_where_they_were() {
+        let item = |n: &str, more: Value| {
+            let mut o = json!({ "name": n, "visible": true, "pos": { "x": 0, "y": 0 }, "scale": { "x": 1, "y": 1 }, "align": 5 });
+            o.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            o
+        };
+        let d = json!({ "name": "O", "current_scene": "S", "resolution": { "x": 1920, "y": 1080 }, "scene_order": [{ "name": "S" }], "sources": [
+            { "id": "image_source", "name": "Frame", "settings": { "file": "C:/o/frame.png" } },
+            { "id": "image_source", "name": "Logo", "settings": { "file": "C:/o/logo.png" } },
+            { "id": "image_source", "name": "Gone", "settings": { "file": "C:/o/gone.png" } },
+            { "id": "image_source", "name": "Empty", "settings": {} },
+            { "id": "browser_source", "name": "Page", "settings": { "url": "file:///C:/o/page.html", "width": 960, "height": 540 } },
+            { "id": "ffmpeg_source", "name": "Loop", "settings": { "is_local_file": true, "local_file": "C:/o/loop.webm", "looping": true } },
+            { "id": "text_gdiplus", "name": "Title", "settings": { "text": "Now playing", "font": { "size": 100 } } },
+            { "id": "scene", "name": "S", "settings": { "items": [
+              item("Frame", json!({})),
+              item("Logo", json!({ "pos": { "x": 1920, "y": 1080 }, "align": 10, "scale": { "x": 0.5, "y": 0.5 } })),
+              item("Logo", json!({ "bounds_type": 2, "bounds": { "x": 960, "y": 540 }, "bounds_align": 0 })),
+              item("Logo", json!({ "bounds_type": 2, "bounds": { "x": 960, "y": 540 }, "bounds_align": 9 })),
+              item("Logo", json!({ "bounds_type": 1, "bounds": { "x": 960, "y": 540 } })),
+              item("Logo", json!({ "crop_left": 100 })),
+              item("Page", json!({ "pos": { "x": 960, "y": 540 } })),
+              item("Loop", json!({})),
+              item("Title", json!({ "scale": { "x": 0.5, "y": 0.5 } })),
+              item("Gone", json!({ "group_item_backup": true })),
+              item("Gone", json!({})), item("Empty", json!({})) ] } } ] });
+        let find = |p: &str| {
+            let (path, moved, size) = match p.rsplit('/').next().unwrap() {
+                "frame.png" => (p, false, (1920.0, 1080.0)),
+                "logo.png" => ("D:/new/logo.png", true, (400.0, 400.0)),
+                "loop.webm" => (p, false, (640.0, 360.0)),
+                "page.html" => return Some(Found { path: "C:/o/page.html".into(), ..Default::default() }),
+                _ => return None,
+            };
+            Some(Found { path: path.into(), moved, size: Some(size) })
+        };
+        let v = import(&d, &Profile { basic: "[Video]\nBaseCX=1280\nBaseCY=720\n".into(), ..Default::default() }, &find).unwrap();
+        let g = v["scenes"][0]["src"].as_array().unwrap();
+        let at = |i: usize| g[i]["l"].clone();
+        assert_eq!(g.len(), 10);
+        assert_eq!(at(0), json!([0.0, 0.0, 100.0, 100.0])); // it used to be a guess
+        assert_eq!((g[1]["path"].as_str(), at(1)), (Some("D:/new/logo.png"), json!([89.58, 81.48, 10.42, 18.52])));
+        assert_eq!(at(2), json!([10.94, 0.0, 28.13, 50.0])); // fitted, in the middle of its box
+        assert_eq!(at(3), json!([0.0, 0.0, 28.13, 50.0]));
+        assert_eq!(at(4), json!([0.0, 0.0, 50.0, 50.0]));
+        assert_eq!((at(5), g[5]["look"]["crop"].clone()), (json!([0.0, 0.0, 15.63, 37.04]), json!([25.0, 0.0, 0.0, 0.0])));
+        assert_eq!((&g[6]["opt"], at(6)), (&json!({ "from": "file", "file": "C:/o/page.html" }), json!([50.0, 50.0, 50.0, 50.0])));
+        assert_eq!(at(7), json!([0.0, 0.0, 33.33, 33.33]));
+        assert!((g[8]["l"][2].as_f64().unwrap() - 15.7).abs() < 0.3 && (g[8]["l"][3].as_f64().unwrap() - 5.32).abs() < 0.1, "{}", g[8]["l"]);
+        let why = |n: &str| v["left"].as_array().unwrap().iter().find(|x| x["n"] == n).map(|x| x["why"].as_str().unwrap().to_string());
+        assert_eq!(why("Gone").as_deref(), Some("Its file is missing: C:/o/gone.png"));
+        assert_eq!((why("Logo").as_deref(), why("Empty").as_deref(), why("Frame")), (Some("Its file had moved. Using D:/new/logo.png"), Some("No picture was picked in OBS"), None));
     }
 
     #[test]
@@ -526,7 +652,7 @@ mod tests {
             app: "[BasicWindow]\nExtraBrowserDocks=[{\"title\":\"Chat\",\"url\":\"https://example.com/c\"},{\"title\":\"File\",\"url\":\"file:///x\"}]\n".into(),
             encoder: json!({ "bitrate": 6000, "keyint_sec": 2 }), service: Value::Null,
         };
-        let v = import(&d, &p).unwrap();
+        let v = import(&d, &p, &here).unwrap();
         let cam = &v["scenes"][0]["src"][0];
         assert_eq!((cam["look"]["crop"][0].as_f64(), cam["look"]["fh"].as_bool(), cam["look"]["ks"].as_f64()), (Some(10.0), Some(true), Some(30.0)));
         assert_eq!(cam["l"], json!([-90.0, 0.0, 90.0, 100.0])); // a flipped item hangs off the other side of its corner

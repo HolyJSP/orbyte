@@ -168,6 +168,40 @@ pub fn foreground() -> Option<(String, String)> {
     Some((w.exe, w.title))
 }
 
+/// What `veil` needs to know about the keys and the pointer: Shift+Tab, Esc, and whether the pointer can be seen.
+pub fn keys() -> (bool, bool, bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT, VK_TAB};
+    unsafe {
+        let down = |k: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
+        let mut c = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+        let pointer = GetCursorInfo(&mut c).is_err() || c.flags.0 & CURSOR_SHOWING.0 != 0;
+        (down(VK_TAB) && down(VK_SHIFT) && !down(VK_CONTROL) && !down(VK_MENU), down(VK_ESCAPE), pointer)
+    }
+}
+/// The program you're using, if it's what one of these captures: that window, or anything that fills the whole
+/// screen, as games do and ordinary maximized windows don't.
+pub fn playing<'a>(mut targets: impl Iterator<Item = &'a str>) -> Option<String> {
+    let h = unsafe { GetForegroundWindow() };
+    if h.0.is_null() {
+        return None;
+    }
+    let exe = describe(h).exe;
+    let full = || unsafe {
+        let mut i = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let ok = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut i).as_bool();
+        let r = i.rcMonitor;
+        ok && seen(h).is_some_and(|s| orbyte_core::cover::inside([r.left, r.top, r.right, r.bottom], s))
+    };
+    let hit = targets.any(|t| match t.strip_prefix("win:") {
+        Some(t) => t.split('|').next().is_some_and(|e| e.eq_ignore_ascii_case(&exe)),
+        None => full(),
+    });
+    (hit && !exe.is_empty()).then_some(exe)
+}
+pub fn running(exe: &str) -> bool {
+    window_list().iter().any(|w| w.exe.eq_ignore_ascii_case(exe))
+}
+
 /// Finds a saved window again, even after the program was restarted or its title changed.
 fn find_window(id: &str) -> Option<HWND> {
     let mut p = id.splitn(3, '|');

@@ -78,6 +78,9 @@ pub struct Shared {
     pub hidden: AtomicBool,
     /// The window is only a small bar.
     pub mini: AtomicBool,
+    /// Asked to hide or show the game by hand, and whether it's hidden now.
+    pub veil_flip: AtomicBool,
+    pub veil: AtomicBool,
     /// Another app is in front.
     pub away: AtomicBool,
     /// 0 to 2: how far to step back because the graphics card is full.
@@ -176,6 +179,8 @@ impl Studio {
             missed: AtomicU64::new(0),
             hidden: AtomicBool::new(false),
             mini: AtomicBool::new(false),
+            veil_flip: AtomicBool::new(false),
+            veil: AtomicBool::new(false),
             away: AtomicBool::new(false),
             ease: AtomicU8::new(0),
             meters: Default::default(),
@@ -432,6 +437,10 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
     let mut whole = true; // the layout changed, so all of the window is new
     let mut plan = Plan::default();
     let mut checked = Instant::now();
+    let mut veil = orbyte_core::veil::Veil::default();
+    sh.veil.store(false, Relaxed);
+    let mut veiled: Vec<(String, String)> = vec![];
+    let (mut still, mut cover, mut game, mut game_seen) = (false, None::<(String, String)>, String::new(), Instant::now());
     fast_thread("Capture");
 
     while !sh.quit.load(Relaxed) {
@@ -472,17 +481,61 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
                 crate::encoder::forgive(); // switched back on, so it gets another try
             }
             sync_sources(&mut src, &st, sh, &g);
+            veiled = st.veiled();
             if !st.same_but_sound(&known) {
                 g.changed();
             }
-            if st.scene != scene {
+            known = st.clone();
+        }
+
+        // Steam's overlay opens in the game: hold on to its last picture, before a new one is looked at.
+        let flip = sh.veil_flip.swap(false, Relaxed);
+        if flip && veiled.is_empty() {
+            sh.toast("Turn on Hide Steam overlay in your game's Source settings first");
+        }
+        let was = still;
+        still = !veiled.is_empty() && {
+            let (keys, esc, pointer) = crate::capture::keys();
+            // Asking which program is in front costs a little, so only when it matters.
+            let front = if keys || still { crate::capture::playing(veiled.iter().map(|v| v.0.as_str())) } else { None };
+            if game_seen.elapsed() > Duration::from_secs(1) {
+                game_seen = Instant::now();
+                if still && !game.is_empty() && !crate::capture::running(&game) {
+                    game.clear();
+                    veil.look(orbyte_core::veil::Look { gone: true, ..Default::default() }, now / 1000);
+                }
+            }
+            let on = veil.look(orbyte_core::veil::Look { front: front.is_some(), keys, esc, pointer, flip, gone: false }, now / 1000);
+            if on && !was {
+                game = front.unwrap_or_default();
+            }
+            on
+        };
+        if veiled.is_empty() {
+            veil = Default::default();
+        }
+        if still != was {
+            g.changed();
+            sh.veil.store(still, Relaxed);
+            (sh.emit)(json!({ "t": "veil", "on": still }));
+            // Another scene meanwhile, if the game on screen asks for one.
+            let here = st.scenes.iter().find(|s| s.id == st.scene);
+            let to = veiled.iter().find(|v| !v.1.is_empty() && v.1 != st.scene && plan.targets.contains(&v.0));
+            cover = to.filter(|_| still && here.is_some()).map(|v| (st.scene.clone(), v.1.clone()));
+        }
+        // Going to a scene yourself comes first.
+        if cover.as_ref().is_some_and(|c| c.0 != st.scene || !st.scenes.iter().any(|s| s.id == c.1)) {
+            cover = None;
+        }
+        let want = cover.as_ref().map_or(&st.scene, |c| &c.1);
+        {
+            if *want != scene {
                 let old = std::mem::take(&mut scene);
                 let how = if st.trans == "sting" && sting.is_empty() { "fade" } else { &st.trans };
                 let us = if how == "sting" { sting.len() as u64 * 1_000_000 / STING_FPS } else { (st.trans_ms.clamp(100.0, 3000.0) * 1000.0) as u64 };
                 change = (how != "cut" && st.scenes.iter().any(|s| s.id == old)).then(|| Change { old, t0: now, us, how: how.into() });
-                scene = st.scene.clone();
+                scene = want.clone();
             }
-            known = st.clone();
         }
         if change.as_ref().is_some_and(|c| now - c.t0 >= c.us) {
             change = None;
@@ -520,6 +573,9 @@ fn video_loop(sh: &Arc<Shared>, rx: &Receiver<VideoMsg>, hwnd: isize, size: &mut
         }
         under.retain(|id| !above.contains(id));
         for id in plan.targets.iter().filter(|id| look && !under.contains(id.as_str())) {
+            if still && veiled.iter().any(|v| v.0 == *id) {
+                continue; // its last picture stays
+            }
             let p = if let Some(c) = src.screens.get_mut(id) {
                 let p = c.poll(&g, &dev);
                 sh.problem(id, c.error.clone());
@@ -850,7 +906,7 @@ fn sound_loop(sh: &Arc<Shared>) {
     let silence = vec![0.0; N * 2];
     let (start, mut blocks) = (sh.us(), 0u64);
     let (mut shown, mut heard) = (0, 0);
-    let mut peaks: HashMap<String, f32> = HashMap::new();
+    let mut peaks: HashMap<String, [f32; 2]> = HashMap::new();
     let mut used = sh.us();
     while !sh.quit.load(Relaxed) {
         let st = sh.state.read().unwrap().clone();
@@ -885,7 +941,7 @@ fn sound_loop(sh: &Arc<Shared>) {
         });
         for (id, p) in m.peaks {
             let e = peaks.entry(id).or_default();
-            *e = e.max(p);
+            *e = [e[0].max(p[0]), e[1].max(p[1])];
         }
         let want = [sh.tracks.iter().any(|t| t.lock().unwrap().live.is_some()), sh.tracks.iter().any(|t| t.lock().unwrap().busy())];
         // Live, recording and clips, the Twitch VOD, then sounds recorded by themselves. A channel that's
@@ -917,11 +973,13 @@ fn sound_loop(sh: &Arc<Shared>) {
         let now = sh.us();
         if sh.hidden.load(Relaxed) || sh.mini.load(Relaxed) {
             peaks.clear(); // nobody is watching the meters
-        } else if now - shown > if sh.away.load(Relaxed) || sh.ease.load(Relaxed) > 0 { 95_000 } else { 45_000 } {
+            // Each block of sound is a new picture of the meters, or every second one behind a game. When the page
+            // draws them itself, or the graphics card is busy, there are fewer.
+        } else if now - shown > st.vu.every(sh.away.load(Relaxed), sh.ease.load(Relaxed) > 0, sh.levels.load(Relaxed)) {
             shown = now;
             if !sh.levels.load(Relaxed) {
                 // The engine draws them under the page, which costs next to nothing.
-                let (moved, hot) = sh.meters.lock().unwrap().step(now, &peaks);
+                let (moved, hot) = sh.meters.lock().unwrap().step(now, &peaks, st.vu.fall());
                 for id in hot.iter().filter(|id| st.ch.iter().any(|c| c.id == **id && !c.mute)) {
                     (sh.emit)(json!({ "t": "hot", "id": id }));
                 }
@@ -930,14 +988,14 @@ fn sound_loop(sh: &Arc<Shared>) {
                     crate::bell::picture();
                 }
                 peaks.retain(|k, _| st.ch.iter().any(|c| c.id == *k));
-                peaks.values_mut().for_each(|p| *p = 0.0);
+                peaks.values_mut().for_each(|p| *p = [0.0; 2]);
             } else {
-                if peaks.values().any(|p| *p > 0.001) {
+                if peaks.values().any(|p| p[0].max(p[1]) > 0.001) {
                     heard = now;
                 }
                 // Two seconds of quiet lets the meters fall to nothing. After that there's nothing to show.
                 if now - heard < 2_000_000 {
-                    let p: serde_json::Map<String, serde_json::Value> = peaks.drain().map(|(k, v)| (k, json!((v * 1000.0).round() / 1000.0))).collect();
+                    let p: serde_json::Map<String, serde_json::Value> = peaks.drain().map(|(k, v)| (k, json!(v.map(|v| (v * 1000.0).round() / 1000.0)))).collect();
                     (sh.emit)(json!({ "t": "peaks", "p": p }));
                 }
                 peaks.clear();

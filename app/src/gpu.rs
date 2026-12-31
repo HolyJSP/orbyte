@@ -310,6 +310,9 @@ pub struct Layout {
     /// The boxes the sound meters sit in, back to front. The page is see-through there.
     pub wells: Vec<Well>,
     pub meters: Vec<Meter>,
+    /// Left and right by themselves, one above the other.
+    #[serde(default)]
+    pub two: bool,
     /// The part of the list you can see right now.
     pub list: [f32; 4],
     /// Bar, louder, too loud, empty, gaps, mark.
@@ -362,7 +365,7 @@ impl Preview {
 
     /// `level` says how far each meter reaches. `only` is what changed since last time: the pictures, the meters
     /// or both. Windows then puts just that part of the window together again.
-    pub fn draw(&mut self, g: &Gpu, size: (u32, u32), at: &Layout, show: &[([f32; 4], Option<&Pic>)], level: &dyn Fn(&str) -> (f32, f32), only: Option<(bool, bool)>) -> Result<()> {
+    pub fn draw(&mut self, g: &Gpu, size: (u32, u32), at: &Layout, show: &[([f32; 4], Option<&Pic>)], level: &dyn Fn(&str) -> [(f32, f32); 2], only: Option<(bool, bool)>) -> Result<()> {
         if size.0 == 0 || size.1 == 0 {
             return Ok(()); // minimized
         }
@@ -398,9 +401,13 @@ impl Preview {
                 g.put(size, &look(w.rad, w.r).consts(px, r, Some(color(&w.c)), None, false, None), r, None);
             }
             for m in at.meters.iter().filter(|m| m.r[2] > 0.0) {
-                let (n, top) = level(&m.id);
-                let [x, y, w, h] = m.r;
-                let pill = Some(orbyte_core::look::Mask { rect: rel(m.r), shape: orbyte_core::look::Shape::Round, r: 100.0 });
+              let [l, r] = level(&m.id);
+              let gap = (m.r[3] / 6.0).round();
+              let half = (m.r[3] - gap) / 2.0;
+              let rows = if at.two { vec![(l, [m.r[0], m.r[1], m.r[2], half]), (r, [m.r[0], m.r[1] + half + gap, m.r[2], half])] } else { vec![((l.0.max(r.0), l.1.max(r.1)), m.r)] };
+              for ((n, top), row) in rows {
+                let [x, y, w, h] = row;
+                let pill = Some(orbyte_core::look::Mask { rect: rel(row), shape: orbyte_core::look::Shape::Round, r: 100.0 });
                 let part = |from: f32, to: f32, ink: usize, a: f32| {
                     if to > from {
                         let r = rel([x + from * w, y, (to - from) * w, h]);
@@ -423,6 +430,7 @@ impl Preview {
                 if top >= 0.03 {
                     part(top.min(1.0 - 2.0 / w), (top + 2.0 / w).min(1.0), 5, 1.0);
                 }
+              }
             }
             if let Some((pictures, meters)) = only {
                 let mut l: Vec<RECT> = vec![];

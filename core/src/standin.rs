@@ -4,6 +4,7 @@
 //! It hears the same messages the page would and answers with the same ones, so the rest of Orbyte can't tell the
 //! difference. `tests/standin.py` plays one stream to both and compares them. What it can't do, like anything that
 //! needs a window, it asks the page back for.
+use crate::guard::Guard;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap};
 
@@ -338,7 +339,7 @@ impl StandIn {
             }
             "replaying" => self.k["replaying"] = m["on"].clone(),
             // Only worth something on screen, right now.
-            "peaks" | "hot" | "win" | "speed" | "ease" | "modes" | "person" | "lists" | "bench" => {}
+            "veil" | "peaks" | "hot" | "win" | "speed" | "ease" | "modes" | "person" | "lists" | "bench" => {}
             "live" | "rec" | "failed" | "confirm_close" | "redraw" | "profiles" | "camera" | "restored" | "resend" => self.wake(m),
             _ => self.queue(m),
         }
@@ -440,10 +441,34 @@ impl StandIn {
         }
         x[if p == "T" { "tid" } else { "lid" }] = m["id"].clone();
         let bad = (self.plug("bot") && !safe).then(|| self.cmds.caught(&text).map(String::from)).flatten();
-        if let Some(h) = &bad {
-            x["gone"] = format!("Chat Bot removed this: “{h}”").into();
-            if truthy(&x["tid"]) {
-                self.send(json!({ "t": "chat", "op": "delete", "a": x["tid"] }));
+        let guard = Guard::read(self.get("guard"));
+        let caught = match &bad {
+            Some(h) => Some((format!("“{h}”"), 0)),
+            None if self.plug("bot") && !safe => {
+                let rank = n(&m["rank"]) as u64;
+                // The site's own time for the message, as the page does.
+                let at = if truthy(&x["at"]) { n(&x["at"]) } else { now as f64 };
+                let again = |t: &str| self.k["ch"].as_array().into_iter().flatten().filter(|c| c["p"] == p && c["who"] == who.as_str() && n(&c["at"]) > at - 30_020.0 && s(c, "text").to_lowercase() == t).count();
+                guard.why(&text, rank, again).map(|w| (w, guard.act))
+            }
+            None => None,
+        };
+        let bad = caught.is_some();
+        if let Some((why, out)) = caught {
+            x["gone"] = format!("Chat Bot removed this{}: {why}", if out > 0 { format!(" and timed them out for {}", crate::guard::time(out)) } else { String::new() }).into();
+            let mine = p == "T" || truthy(&self.k["acc"][if p == "Y" { "ytSign" } else { "kickSign" }]);
+            let id = if truthy(&x["tid"]) { x["tid"].clone() } else { x["lid"].clone() };
+            let mut act = |mut o: Value| {
+                if p != "T" {
+                    o["site"] = m["site"].clone();
+                }
+                self.send(o);
+            };
+            if mine && truthy(&id) {
+                act(json!({ "t": "chat", "op": "delete", "a": id }));
+            }
+            if mine && out > 0 && truthy(&x["uid"]) {
+                act(json!({ "t": "chat", "op": "timeout", "a": x["uid"].as_str().map_or_else(|| x["uid"].to_string(), String::from), "secs": out }));
             }
         } else {
             let (bd, parts) = (self.badges_of(p, &x), self.parts(p, &x, &text));
@@ -452,7 +477,7 @@ impl StandIn {
         }
         self.add(x);
         let mine = &self.k["acc"][match p { "T" => "login", "Y" => "ytSign", _ => "kickSign" }];
-        if self.plug("bot") && bad.is_none() && truthy(mine) {
+        if self.plug("bot") && !bad && truthy(mine) {
             if let Some(a) = self.reply(&text, &who, n(&m["rank"]) as u64, now) {
                 self.send(json!({ "t": "chat", "op": "say", "a": a, "site": m["site"] }));
             }
@@ -687,6 +712,7 @@ impl StandIn {
             "record" => self.send(json!({ "t": "record", "on": !rec })),
             "clip" => self.send(json!({ "t": "clip", "secs": clip["secs"] })),
             "mark" => self.send(json!({ "t": "mark", "twitch": truthy(self.get("markTw")) })),
+            "steam" => self.send(json!({ "t": "veil" })),
             "replay" if self.k["replaying"] == true => self.send(json!({ "t": "stop_replay" })),
             "replay" => self.send(json!({ "t": "clip", "secs": clip["replay"], "speed": clip["speed"], "play": true })),
             "delay" => self.delay(30, now),

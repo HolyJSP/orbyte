@@ -50,6 +50,29 @@ pub fn sign(m: &mut Manifest, secret: &str) -> Result<(), String> {
     m.sig = B64.encode(k.sign(m.signed_part().as_bytes()).as_ref());
     Ok(())
 }
+/// What a published list of file fingerprints is signed for. Update files start differently, so one signature can't stand in for the other.
+pub const LIST: &str = "orbyte";
+fn field(b: &[u8]) -> Vec<u8> {
+    [&(b.len() as u32).to_be_bytes(), b].concat()
+}
+/// The release key as OpenSSH writes it, in the form `ssh-keygen -Y verify` reads.
+pub fn signer(public: &str) -> Result<String, String> {
+    let k = B64.decode(public).map_err(|_| "That isn't a release key")?;
+    Ok(format!("orbyte ssh-ed25519 {}\n", B64.encode([field(b"ssh-ed25519"), field(&k)].concat())))
+}
+/// An OpenSSH signature of `text`, which Windows, macOS and Linux can check without installing anything.
+pub fn sign_list(text: &[u8], secret: &str) -> Result<String, String> {
+    let k = B64.decode(secret.trim()).map_err(|_| "That isn't a release key")?;
+    let k = Ed25519KeyPair::from_pkcs8(&k).map_err(|e| e.to_string())?;
+    let about = [field(LIST.as_bytes()), field(b""), field(b"sha512")].concat();
+    let sum = ring::digest::digest(&ring::digest::SHA512, text);
+    let sig = k.sign(&[b"SSHSIG".as_slice(), &about, &field(sum.as_ref())].concat());
+    let public = [field(b"ssh-ed25519"), field(k.public_key().as_ref())].concat();
+    let sig = [field(b"ssh-ed25519"), field(sig.as_ref())].concat();
+    let all = B64.encode([b"SSHSIG".as_slice(), &1u32.to_be_bytes(), &field(&public), &about, &field(&sig)].concat());
+    let lines = all.as_bytes().chunks(70).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("\n");
+    Ok(format!("-----BEGIN SSH SIGNATURE-----\n{lines}\n-----END SSH SIGNATURE-----\n"))
+}
 /// Is `a` a higher version than `b`?
 pub fn newer(a: &str, b: &str) -> bool {
     let n = |s: &str| s.trim_start_matches('v').split('.').map(|p| p.parse::<u32>().unwrap_or(0)).chain([0, 0, 0]).take(3).collect::<Vec<_>>();
@@ -92,5 +115,18 @@ mod tests {
         m.url = "https://evil.example/o.zip".into();
         assert!(m.check(&public).is_err());
         assert!(newer("0.10.0", "0.9.9") && newer("v1", "0.9") && !newer("0.4.0", "0.4.0"));
+    }
+    #[test]
+    fn a_signed_list_is_laid_out_as_openssh_expects() {
+        let (secret, public) = new_key().unwrap();
+        let text = sign_list(b"abc  Orbyte-setup.exe\n", &secret).unwrap();
+        let body: String = text.lines().filter(|l| !l.starts_with('-')).collect();
+        let b = B64.decode(body).unwrap();
+        assert!(b.starts_with(b"SSHSIG\0\0\0\x01") && text.lines().all(|l| l.len() <= 70));
+        let sum = ring::digest::digest(&ring::digest::SHA512, b"abc  Orbyte-setup.exe\n");
+        let said = [b"SSHSIG".as_slice(), &field(b"orbyte"), &field(b""), &field(b"sha512"), &field(sum.as_ref())].concat();
+        UnparsedPublicKey::new(&ED25519, B64.decode(&public).unwrap()).verify(&said, &b[b.len() - 64..]).unwrap();
+        assert!(signer(&public).unwrap().starts_with("orbyte ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI"));
+        assert!(sign_list(b"x", "nonsense").is_err());
     }
 }

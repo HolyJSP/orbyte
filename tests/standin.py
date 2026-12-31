@@ -28,7 +28,7 @@ SET = {
     "scenes": [{"id": f"s{i}", "name": f"Scene {i}", "c": "#6af", "src": [{"id": f"v{i}", "type": "video", "name": "V", "l": F, "v": F, "on": True, "opt": {"path": "x", "end": "scene:s2"}}]} for i in range(4)],
     "scene": "s0", "ch": [{"id": f"c{i}", "name": f"Sound {i}", "v": 80, "k": 1, "ic": "vol", "mic": i == 0, "mute": False, "dev": "x", "only": [None, ["s0", "s1"], ["s2"]][i], "r": {"live": 1, "vod": 1, "rec": 1}, "fx": []} for i in range(3)],
     "welcomed": True, "dockv": 5, "markTw": True, "keys": {}, "plug": {"delay": True, "switcher": True, "bot": True, "chat": True}, "dest": {"twitch": True, "custom": True}, "emotes": True, "auto": 5, "style": "Rewind",
-    "rules": [{"app": "cs2.exe", "how": "In front", "to": "s1"}, {"app": "youtube", "how": "In front", "to": "s3"}], "clip": {"secs": 45, "replay": 10, "speed": 1}, "cmdText": CMDS, "letGo": True, "acts": [],
+    "rules": [{"app": "cs2.exe", "how": "In front", "to": "s1"}, {"app": "youtube", "how": "In front", "to": "s3"}], "clip": {"secs": 45, "replay": 10, "speed": 1}, "cmdText": CMDS, "guard": {"links": True, "caps": True, "long": True, "repeat": True, "free": 2, "act": 60, "max": 300, "allow": ["clips.twitch.tv", "youtube.com"]}, "letGo": True, "acts": [],
 }
 ACC = {"clientId": "", "login": "jsp", "signin": True, "stale": False, "kick": 5, "kickName": "jsp", "kickSign": True, "kickBadges": [[1, "https://files.kick.com/1.png"], [3, "https://files.kick.com/3.png"]], "ytSign": True, "ytName": "JSP", "youtube": "", "hasYoutube": False, "hasStreamelements": True,
        "sites": [{"id": "twitch", "kind": "twitch", "name": "Twitch", "url": "rtmps://a", "pic": "l", "has": True}, {"id": "custom", "kind": "custom", "name": "Relay", "url": "rtmp://b", "pic": "l", "has": True}]}
@@ -40,7 +40,7 @@ SAME = {"chat", "overlay", "emotes", "info", "delay", "record", "clip", "mark", 
 def script(seed):
     """What happens during a stream: seconds since the handover, and a message."""
     r = random.Random(seed)
-    say = ["hello", "!rank", "!elo x y", "!so @Bob nice", "!vip", "!sub", "!all", "!long", "catJAM  RainTime wow", "RainTime catJAM RainTime", "fr33  sk1ns here", "F R E E S K I N S!!", "buy   followers", "evil Kappa Keepo", "!", "!!", "  !rank", "ünïcode 🎉 catJAM", "a\tb", "", "x" * 700, "!bad", "!so"]
+    say = ["hello", "!rank", "!elo x y", "!so @Bob nice", "!vip", "!sub", "!all", "!long", "catJAM  RainTime wow", "RainTime catJAM RainTime", "fr33  sk1ns here", "F R E E S K I N S!!", "buy   followers", "evil Kappa Keepo", "!", "!!", "  !rank", "ünïcode 🎉 catJAM", "a\tb", "", "x" * 700, "!bad", "!so", "see https://evil.example/x", "SKINZ.gg now", "go skinz [dot] com", "https://clips.twitch.tv/a", "m.youtube.com/x evil.net", "WHAT WAS THAT SHOT", "cs2.exe 1.5/2", "hello", "hello", "Ünï.com ß.de/"]
     out, ids, t = [], [], 0.0
     for i in range(260):
         t += r.choice([0.05, 0.2, 0.7, 1.5, 4, 9])
