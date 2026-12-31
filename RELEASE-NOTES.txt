@@ -1,3 +1,15 @@
+Edit a chat command in its own window: name, reply, who can use it and the wait, with a preview. If you close the text editor without saving, you can still save what you typed.
+Chat filters: block links, all caps, long messages and repeats. Choose who they skip, which sites are allowed, and whether to add a timeout.
+Blocked messages are now also removed on Kick and YouTube when you're signed in there.
+Orbyte's own Discord is now under !orbyte, so !discord is free for yours.
+OBS import puts overlays where they were, at the right size, and finds files that were moved. Pick a folder if some are still missing.
+Sound meters have left and right bars with dB numbers, fall faster and stay smooth while you're in a game. Meter options has the rest.
+A thin line between chat messages makes them easier to read. Turn it off at the top of the Chat dock.
+The plus beside your streaming sites is centered.
+Each published version now comes with signed fingerprints of its files, so anyone can check that a download is the real one. CHECK-DOWNLOAD.md has the steps.
+The Vertical only preview is no longer squeezed.
+Hide the Steam overlay from viewers. In your game's Source settings, set Hide Steam overlay to freeze the game or show another scene. It starts with Shift+Tab and ends when you close the overlay. Steam's own pop-ups still show.
+A new hotkey, Hide or show the game, does the same by hand.
 Empty lists now say what goes in them and have a button to start: sources, audio, chat, auto scenes, commands and backups.
 Hotkeys you've set stand out from the ones you haven't.
 Settings are easier to scan: each title sits with its own group, and help text is easier to read.

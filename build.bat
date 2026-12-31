@@ -152,8 +152,10 @@ if /i not "%DO%"=="release" goto finished
 rem ---- 6. Sign the update and publish ----
 cargo run -q -p orbyte-core --bin release -- manifest "dist\Orbyte-windows.zip" "%ORBYTE_ZIP_URL%"
 if errorlevel 1 goto failed
+cargo run -q -p orbyte-core --bin release -- list "dist\Orbyte-setup.exe" "dist\Orbyte-windows.zip"
+if errorlevel 1 goto failed
 if not defined ORBYTE_REPO (
-  echo Upload dist\Orbyte-setup.exe and dist\Orbyte-windows.zip first, then dist\update.json.
+  echo Upload dist\Orbyte-setup.exe, Orbyte-windows.zip, SHA256SUMS.txt, SHA256SUMS.txt.sig and orbyte-key.txt first, then update.json.
   goto finished
 )
 echo.
@@ -162,13 +164,14 @@ where gh >nul 2>nul
 if errorlevel 1 goto by_hand
 call :ask "Publish it on GitHub now, for everyone"
 if errorlevel 1 goto by_hand
-gh release create "v%VER%" "dist\Orbyte-setup.exe" "dist\Orbyte-windows.zip" "dist\update.json" --repo "%ORBYTE_REPO%" --title "Orbyte %VER%" --notes-file RELEASE-NOTES.txt
+gh release create "v%VER%" "dist\Orbyte-setup.exe" "dist\Orbyte-windows.zip" "dist\SHA256SUMS.txt" "dist\SHA256SUMS.txt.sig" "dist\orbyte-key.txt" "dist\update.json" --repo "%ORBYTE_REPO%" --title "Orbyte %VER%" --notes-file "dist\release-page.md"
 if errorlevel 1 goto by_hand
 echo Published. Installed copies see it the next time they check.
 goto finished
 :by_hand
-echo Make a release with the tag v%VER% on this page and add these three files from the dist folder:
-echo   Orbyte-setup.exe, Orbyte-windows.zip and update.json
+echo Make a release with the tag v%VER% on this page and add these six files from the dist folder:
+echo   Orbyte-setup.exe, Orbyte-windows.zip, SHA256SUMS.txt, SHA256SUMS.txt.sig, orbyte-key.txt and update.json
+echo Paste dist\release-page.md as its description.
 echo   https://github.com/%ORBYTE_REPO%/releases/new?tag=v%VER%
 :finished
 echo.

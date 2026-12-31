@@ -2,7 +2,7 @@
 
 Streaming and recording studio for Windows, written in Rust. MIT licensed. Support: https://discord.gg/CqbzRCGZBA
 
-**Version 0.30.0 is an early test build.** Record something first, then try a real stream.
+**Version 0.32.0 is an early test build.** Record something first, then try a real stream.
 
 ## Run it
 
@@ -54,7 +54,7 @@ Your PC sends a separate copy to each site, so three sites at 6 Mbps need about 
 They live in `%APPDATA%\Orbyte\commands.txt`. Edit it in Orbyte (Chat bot dock) or in Notepad; Orbyte notices when you save.
 
 ```
-!discord, !dc = Join us: https://discord.gg/CqbzRCGZBA
+!socials, !links = Find me here: (your links)
 !so [mods] = Go check out {target}!
 !hug [everyone, 10s] = {user} hugs {target}! {count} so far.
 every 20m = Enjoying the stream? Hit follow!
@@ -62,6 +62,19 @@ block free skins
 ```
 
 Timed messages (`every`) go to Twitch, YouTube and Kick, on whichever of them you're live and signed in.
+
+You don't have to write that text. In the **Chat bot** dock, the pencil beside a command opens it with its name, reply, who can use it and how long to wait, and shows what chat will see. The plus makes a new one. Saving changes only that command, so your comments and order stay. The starter command `!orbyte` links to Orbyte's own Discord. Make your own `!discord` for yours.
+
+### Chat filters
+
+Also in the **Chat bot** dock. All of them are off until you turn them on.
+
+- **Block links:** any web address, also written like `site (dot) com`. Pick sites that are always allowed, such as `clips.twitch.tv`.
+- **Block all caps:** at least 12 letters, most of them capitals.
+- **Block long messages:** over 150 to 400 characters.
+- **Block repeats:** the same person sending the same message a third time within 30 seconds.
+
+**Filter options** sets who they skip (subs, VIPs or only mods), and whether a caught message is only removed or also gets a timeout. You and your mods are never filtered. They need you to be signed in to the site, and **Test a message** shows what they'd do.
 
 ## Stingers
 
@@ -167,6 +180,12 @@ Press the eye on the **Preview** dock, use **View > Show the preview**, or set a
 - **Hotkeys, video settings, transition, browser docks and stream key.** The key goes straight to Windows Credential Manager and is never shown.
 
 A list shows what needs a look. VST plugins, masks, stingers, push to talk and balance don't come over. OBS doesn't save which screen you used in a way Orbyte can match, so screens start on your main one.
+
+### Overlays
+
+Pictures, videos, web overlays and overlay files keep their place, size and cropping. Orbyte reads how big each picture really is, and follows OBS's boxes and groups.
+
+If a file isn't where OBS says, Orbyte looks for the same name in the folder of your scene collection, then your Desktop, Downloads, Documents, Pictures and Videos. Anything it can't find is listed, with **Pick a folder** to look somewhere else, such as another drive. Text size is worked out from the font, so check those.
 
 ## Badges in chat
 
@@ -352,6 +371,8 @@ Every mic has a clock of its own that runs a hair fast or slow. Orbyte watches f
 
 If your voice and lips don't match, right-click the sound and pick **Delay to match video**, or set **Show it later by** in the camera's Source settings. A delayed camera keeps its pictures in graphics memory: about 125 MB for half a second of 1080p at 30 fps.
 
+Each sound has a bar for the left and one for the right, with dB numbers under them. The yellow part starts at -20 dB and the red at -9. A voice usually sits in the yellow. **Meter options** at the top of the Audio dock switches to one bar, hides the numbers, sets how fast the bars fall, and chooses whether they stay smooth while you're in a game.
+
 ## Names, order and size
 
 Double-click any scene, source or sound to rename it, and drag it to move it. **Ctrl +**, **Ctrl -** and **Ctrl 0** change the size of the whole interface. Double-click a dock's name to fill the window with it, and again to go back.
@@ -361,6 +382,17 @@ Chat has its own tabs: one per site, your mentions, and any you add with +.
 ## Twitch VOD sound
 
 In **Settings → Audio routing**, turn off VOD for anything you want live only. Set it before you go live. During a gradual delay change the VOD is silent for a few seconds.
+
+## Hiding the Steam overlay
+
+Steam draws its overlay into the game's own picture, so every way of capturing the game or the screen sees it. In the game's **Source settings**, set **Hide Steam overlay** to **Freeze the game** or to another scene. From Shift+Tab until you close the overlay, that's what your stream, recordings, clips and the preview get. Your game's sound and your mic carry on.
+
+- It goes by Shift+Tab. If you picked other keys for the overlay in Steam, set the **Hide or show the game** hotkey and press that first.
+- While you play, Orbyte sees the overlay close however you close it, because the mouse pointer goes away. If you opened it from a game's menu, close it with Shift+Tab or Esc. When it isn't sure, the game stays hidden. **Show the game** at the bottom of the window, or the hotkey, brings it back.
+- Steam's pop-ups, such as a friend's message, still show: nothing says they're coming. To keep those out too, turn the overlay off for the game in Steam: **Properties, General, Enable the Steam Overlay while in-game**.
+- For a captured screen it works in whatever fills the whole screen.
+
+Nothing is loaded into the game, which matters for anti-cheat. Games imported from OBS have this on, unless **Capture third-party overlays** was on there.
 
 ## Clips and replays
 
@@ -389,7 +421,9 @@ Do this once:
 2. Run `build.bat release` and type the repository's name. This makes `release.cfg` and your release key.
 3. Back up `update-key.txt` somewhere safe and never share it. Without it, installed copies can't update.
 
-For each version, raise the number in `Cargo.toml`, write what's new in `RELEASE-NOTES.txt` and run `build.bat release`. It builds the app, the installer and the signed update. If you have GitHub's `gh` tool it can publish them too. Otherwise it tells you which three files to add to the release.
+For each version, raise the number in `Cargo.toml`, write what's new in `RELEASE-NOTES.txt` and run `build.bat release`. It builds the app, the installer and the signed update, and signs a list of their fingerprints. If you have GitHub's `gh` tool it can publish them too. Otherwise it tells you which six files to add to the release.
+
+The first time, also post `dist\orbyte-key.txt` somewhere other than GitHub, such as your Discord. It's the public half of your key, so it's safe to share. With it in two places, people can tell if one was changed. [Check your download](ui/docs/CHECK-DOWNLOAD.md) has the steps for them.
 
 Copies only update themselves when they were built this way, and only accept updates signed with your key. `build.bat installer` makes just the installer.
 
